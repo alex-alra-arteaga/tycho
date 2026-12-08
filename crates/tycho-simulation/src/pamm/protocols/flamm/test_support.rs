@@ -1543,8 +1543,8 @@ pub(super) fn pool(byte: u8) -> FakePool {
 /// `dfbabab1595a913dd3da494687b169a9c80a4d1c` (the build deployed on Ethereum; Base's and BNB
 /// Chain's builds hold the same `EverlongHook.sol`): `EverlongHook.sol:52-101` (`Leverage`, and
 /// `Params`, whose leading 27 words are given by width), `LeverageLib.sol:109-118` (`State`) and
-/// `IPairHook.sol:27-60, 93-101` (`PairRequest`, `PairFill`), with the two views the sampler
-/// calls on the hook.
+/// `IPairHook.sol:27-60, 93-101` (`PairRequest`, whose first ten words are a nested `RequestHead`
+/// so no tuple passes 24 fields, and `PairFill`), with the two views the sampler calls on the hook.
 pub(super) mod everlong_hook {
     alloy::sol! {
         struct Leverage {
@@ -1558,10 +1558,13 @@ pub(super) mod everlong_hook {
             uint256 cvWad; uint256 debtWad; uint256 crMarkWad; uint256 crFeedWad;
             bool upActive; bool dnActive; uint256 bidWad; uint256 askWad;
         }
-        struct PairRequest {
+        struct RequestHead {
             address sender; address tokenIn; address tokenOut; uint8 indexIn; uint8 indexOut;
             uint16 mode; uint16 features; uint16 protocolFeeBp; uint64 feeFloorWad;
-            uint64 feeCapWad; uint64 bandWad; uint256 usdIn; uint256 usdOut; uint256 amountIn;
+            uint64 feeCapWad;
+        }
+        struct PairRequest {
+            RequestHead head; uint64 bandWad; uint256 usdIn; uint256 usdOut; uint256 amountIn;
             uint256 maxAmountOut; uint256 heldIn; uint256 suppliedIn; uint256 postedIn;
             uint256 owedIn; uint256 heldOut; uint256 suppliedOut; uint256 postedOut;
             uint256 owedOut; uint256 restHeldN18; uint256 restOwedN18; uint256 extension;

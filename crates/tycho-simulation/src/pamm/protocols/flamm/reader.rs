@@ -2183,16 +2183,18 @@ mod tests {
 
         let at = |k: u8| Address::with_last_byte(k);
         let request = PairRequest {
-            sender: at(0),
-            tokenIn: at(1),
-            tokenOut: at(2),
-            indexIn: 3,
-            indexOut: 4,
-            mode: 5,
-            features: 6,
-            protocolFeeBp: 7,
-            feeFloorWad: 8,
-            feeCapWad: 9,
+            head: RequestHead {
+                sender: at(0),
+                tokenIn: at(1),
+                tokenOut: at(2),
+                indexIn: 3,
+                indexOut: 4,
+                mode: 5,
+                features: 6,
+                protocolFeeBp: 7,
+                feeFloorWad: 8,
+                feeCapWad: 9,
+            },
             bandWad: 10,
             usdIn: U256::from(11),
             usdOut: U256::from(12),
@@ -2243,8 +2245,17 @@ mod tests {
         assert_eq!(state.len(), 8);
         assert_eq!(state[6], U256::from(6));
 
-        assert_eq!(quotePairCall::SELECTOR, QUOTE_PAIR_SELECTOR);
-        assert_eq!(levStateCall::SELECTOR, LEV_STATE_SELECTOR);
+        // the request's nesting in the transcription is not the source's: the selectors are those
+        // of the flat 26-member tuple
+        let tuple = "(address,address,address,uint8,uint8,uint16,uint16,uint16,uint64,uint64,\
+                     uint64,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,\
+                     uint256,uint256,uint256,uint256,uint256,uint256,uint256)";
+        let selector = |name: &str| {
+            let hash = keccak256(format!("{name}({tuple})"));
+            [hash[0], hash[1], hash[2], hash[3]]
+        };
+        assert_eq!(selector("quotePair"), QUOTE_PAIR_SELECTOR);
+        assert_eq!(selector("levState"), LEV_STATE_SELECTOR);
     }
 
     /// An error's form decides its class, so no wording on either side of the line can move it.

@@ -1328,10 +1328,10 @@ fn the_fake_pool_answers_the_hooks_views_in_the_sources_layouts() {
         [P_SPREAD, P_SPREAD_DN, P_UP_CAP, P_DN_CAP, P_BAND].map(|slot| fake.get(slot))
     );
 
-    let fill = quotePairCall::abi_decode_returns(&ask(request(quotePairCall::SELECTOR)))
+    let fill = quotePairCall::abi_decode_returns(&ask(request(QUOTE_PAIR_SELECTOR)))
         .expect("quotePair answers a PairFill");
     assert_eq!(fill.feeWad, fake.get(CURVE_FEE));
-    let state = levStateCall::abi_decode_returns(&ask(request(levStateCall::SELECTOR)))
+    let state = levStateCall::abi_decode_returns(&ask(request(LEV_STATE_SELECTOR)))
         .expect("levState answers a State");
     assert_eq!((state.cvWad, state.bidWad), (fake.get(CV), fake.get(BID)));
 }
