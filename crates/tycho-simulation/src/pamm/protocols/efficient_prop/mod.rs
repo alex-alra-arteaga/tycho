@@ -662,20 +662,32 @@
 //!
 //! A block lands every 450 ms. Its header names its milliseconds (`milliTimestamp`, or the low
 //! eight bytes of its `mixHash` where they are under a second), and its `timestamp` is its second.
-//! A front there runs the block's second as its clock: mode 0, or mode 3 while the millisecond
-//! precompile `0x70` it reads answers nothing, as it does today, the front then taking the start
-//! of the block's second. Each poll asks the precompile as the front does, with `timestampMs()`.
-//! A front on any other clock, or one whose precompile answers, ends the feed: no block override
-//! sets the milliseconds it would read. So every feed on BNB Chain ends at the hard fork that
-//! gives `0x70` code, until this integration samples a block's milliseconds.
+//! A front there runs mode 0, the block's second, or mode 3, the millisecond precompile `0x70`,
+//! as the deployed front does. The precompile answers on mainnet: at block 138,192,547 (8 Dec
+//! 2026) it answered the header's `milliTimestamp`, though `0x70` holds no code. So a front in
+//! mode 3 reads each block's own milliseconds; where the precompile answers nothing, as before
+//! the upgrade that gave the chain one, it reads the start of the block's second, as mode 0 does.
+//! Each poll asks the precompile at the head as the front does, with `timestampMs()`. Under an
+//! `eth_call`'s block override a BNB Chain node answers the override's second and the sub-second
+//! the override's `prevRandao` holds in its low eight bytes, zero where it holds none, and
+//! ignores a state override of `0x70`'s code (read from a public node at that block). So each
+//! call under an override sets `prevRandao` to the sub-second of the block it samples, and reads
+//! the precompile before the doors: a node answering there another time than the one set fails
+//! the poll. A head at which the precompile reads other milliseconds than its header names serves
+//! nothing (outcome `clock_unknown` of `efficient_prop_polls_total`), and a precompile answer that
+//! is neither nothing nor a time in the head's second fails the poll. A front on any other clock
+//! ends the feed.
 //!
 //! A map names its block (`blockNumber`) and no slot, and only a map for the block after the
-//! node's latest is used. That block lands 450 ms after the head, in the head's second or the one
-//! after, so the doors are asked at the next block under each of those seconds, and at the block
-//! after under each for the listings that carry. A size is sampled at the least the door answers
-//! across them, and a size whose path (custody or route) differs between two of them is not
-//! quoted. A side lives until the head's milliseconds and 450 ms, or 900 ms where it lives through
-//! the block after, less the landing allowance (100 ms by default,
+//! node's latest is used. That block lands 450 ms after the head. Where the front reads the
+//! precompile, the doors are asked at the next block at the head's milliseconds and 450 ms, and
+//! at the block after at 900 ms for the listings that carry: the front reads those very
+//! milliseconds there. Where it reads the block's second, the next block falls in the head's
+//! second or the one after, so the doors are asked at the next block under each of those seconds,
+//! and at the block after under each for the listings that carry. A size is sampled at the least
+//! the door answers across them, and a size whose path (custody or route) differs between two of
+//! them is not quoted. A side lives until the head's milliseconds and 450 ms, or 900 ms where it
+//! lives through the block after, less the landing allowance (100 ms by default,
 //! [`EfficientPropFeedBuilder::landing_allowance`]): a route must reach 48 Club before it seals
 //! the block. A side is served only where 50 ms of that remain, so a poll serves the next block
 //! alone only where it answers within about 300 ms of the head. Such a side is served until 350 ms

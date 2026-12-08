@@ -159,10 +159,16 @@ const CLOCK_PRECOMPILE: u64 = 3;
 /// (`PropAMMClock.BASE_TIME`). A Base front refuses mode 3 at its construction.
 const BASE_TIME: Address = address!("4200000000000000000000000000000000000030");
 
-/// The millisecond timestamp precompile of BNB Chain's BEP-706, which a front in mode 3 reads:
-/// before the precompile exists the address answers nothing, and the front reads the start of
-/// the block's second, as in mode 0. A BNB front is served only while it answers nothing (see
-/// [`DoorsReader::read_listings`]).
+/// The millisecond timestamp precompile of BNB Chain's BEP-706, which a front in mode 3 reads: it
+/// answers the block's milliseconds, and where it answers nothing (before the upgrade that gave
+/// BNB Chain the precompile) the front reads the start of the block's second, as in mode 0. It
+/// answers on BNB Chain mainnet: at block 138,192,547 (8 Dec 2026) its answer was the header's
+/// `milliTimestamp`. Under an `eth_call`'s block override a BNB Chain node answers the override's
+/// second and the sub-second the override's `prevRandao` holds in its low eight bytes, zero where
+/// it holds none, and it ignores a state override of the address's code (read from a public node
+/// at that block). So a read under a block override sets `prevRandao` to the block's own
+/// sub-second ([`SubSecond::Precompile`]), and checks the precompile's answer under it (see
+/// [`DoorsReader::override_checks`]).
 const MS_PRECOMPILE: Address = address!("0000000000000000000000000000000000000070");
 
 /// Calls per `aggregate3`. A door's `quote` costs about 70k to 110k gas, so a full call stays
@@ -660,22 +666,48 @@ impl OpenDoor {
 
 /// A block an `eth_call` runs at under a block override: its number and time, and the front's
 /// clock there, ms, and whether that reads the block's own milliseconds (`exact`) rather than the
-/// start of its second; and, where the clock there reads BaseTime, the sub-second BaseTime stores
-/// at that block, ms, which the call sets with a state override (see [`state_override`]).
+/// start of its second; and, where the clock there reads a millisecond source whose sub-second
+/// the call must set, that sub-second ([`SubSecond`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct At {
     pub number: u64,
     pub time: u64,
     pub ms: u64,
     pub exact: bool,
-    pub base_time: Option<u64>,
+    pub sub: Option<SubSecond>,
 }
 
-/// The overriding fields of an `eth_call`'s block override, as nodes take them.
+impl At {
+    /// The block override's `prevRandao`, where the clock there reads BNB Chain's millisecond
+    /// precompile: the block's sub-second in its low eight bytes, which the precompile then
+    /// answers (see [`MS_PRECOMPILE`]).
+    fn prev_randao(&self) -> Option<B256> {
+        match self.sub {
+            Some(SubSecond::Precompile(sub)) => Some(B256::from(U256::from(sub))),
+            Some(SubSecond::BaseTime(_)) | None => None,
+        }
+    }
+}
+
+/// The sub-second, ms, a call under a block override sets for the front's millisecond source at
+/// that block, which no block override's number and time move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum SubSecond {
+    /// The sub-second BaseTime stores, set with a state override (see [`state_override`]).
+    BaseTime(u64),
+    /// The sub-second BNB Chain's millisecond precompile answers, set with the block override's
+    /// `prevRandao` (see [`At::prev_randao`]).
+    Precompile(u64),
+}
+
+/// The overriding fields of an `eth_call`'s block override, as nodes take them: `prevRandao`
+/// only where the block's clock reads BNB Chain's millisecond precompile.
 #[derive(Debug, Clone, Serialize)]
 struct BlockOverride {
     number: U64,
     time: U64,
+    #[serde(rename = "prevRandao", skip_serializing_if = "Option::is_none")]
+    prev_randao: Option<B256>,
 }
 
 /// The front's clock at the read's block, as `PropAMMClock.read` reads it, and at the blocks after
@@ -683,6 +715,11 @@ struct BlockOverride {
 /// otherwise, and in mode 1, it reads the BaseTime predeploy where that answers within the block's
 /// second; otherwise, and in mode 0, the start of the block's second, to which the age clock adds
 /// the front's slack.
+///
+/// In mode 3 on BNB Chain it reads the millisecond precompile where that answers within the
+/// block's second, as it does on mainnet, and a builder chain's next block is then read at the
+/// head's milliseconds and the chain's block time ([`Self::at_ms`]), the precompile's sub-second
+/// set by the block override ([`SubSecond::Precompile`]).
 ///
 /// The blocks after the read are those the chain makes: on a counted clock one every 200 ms, the
 /// count staying in each block's second. Where the clock reads its millisecond source instead, one
@@ -751,6 +788,23 @@ impl FrontClock {
         clock
     }
 
+    /// The clock at a later block `number` whose millisecond source answers `ms`, the block's own
+    /// milliseconds, its time being their second: a builder chain's next block on a front that
+    /// reads BNB Chain's millisecond precompile ([`Self::reads_precompile`]), which the read
+    /// samples under a block override setting the precompile's sub-second there.
+    pub(super) fn at_ms(&self, number: u64, ms: u64) -> Self {
+        let timestamp = ms / 1000;
+        let mut clock = Self { number, timestamp, source_sub_ms: None, counted: false, ..*self };
+        (clock.ms, clock.exact) = clock.reads(number, timestamp, Some(ms));
+        clock
+    }
+
+    /// Whether the clock reads BNB Chain's millisecond precompile at its block: mode 3, where the
+    /// precompile answered within the block's second.
+    pub(super) fn reads_precompile(&self) -> bool {
+        self.exact && self.source() == Some(MS_PRECOMPILE)
+    }
+
     /// The contract the front's clock reads milliseconds from, where its mode reads one.
     pub(super) fn source(&self) -> Option<Address> {
         match self.mode {
@@ -791,14 +845,17 @@ impl FrontClock {
         self.ms
     }
 
-    /// The read's block.
+    /// The read's block: where the clock reads BNB Chain's millisecond precompile, with its
+    /// sub-second, which a call under a block override sets.
     fn read_at(&self) -> At {
         At {
             number: self.number,
             time: self.timestamp,
             ms: self.ms,
             exact: self.exact,
-            base_time: None,
+            sub: self
+                .reads_precompile()
+                .then_some(SubSecond::Precompile(self.ms % 1000)),
         }
     }
 
@@ -844,7 +901,7 @@ impl FrontClock {
                 time: ms / 1000,
                 ms,
                 exact: true,
-                base_time: None,
+                sub: None,
             };
         }
         if let Some(source0) = self.stepped_source_ms() {
@@ -855,8 +912,8 @@ impl FrontClock {
                 let (number, time) = (self.number + blocks, source_ms / 1000);
                 let (ms, exact) = self.reads(number, time, Some(source_ms));
                 if ms <= target_ms {
-                    let base_time = base_time.then_some(source_ms % 1000);
-                    return At { number, time, ms, exact, base_time };
+                    let sub = base_time.then_some(SubSecond::BaseTime(source_ms % 1000));
+                    return At { number, time, ms, exact, sub };
                 }
             }
             return self.read_at();
@@ -866,7 +923,7 @@ impl FrontClock {
             let number = self.number + (time - self.timestamp);
             let (ms, exact) = self.reads(number, time, None);
             if ms <= target_ms {
-                return At { number, time, ms, exact, base_time: None };
+                return At { number, time, ms, exact, sub: None };
             }
             time -= 1;
         }
@@ -1312,7 +1369,8 @@ struct NextTaken {
 #[derive(Debug, Clone)]
 struct NextMoments {
     /// The next block at each time it may carry: its slot's on Ethereum; on BNB Chain the
-    /// head's second and the one after, since a block 450 ms on may fall in either.
+    /// head's second and the one after, since a block 450 ms on may fall in either, or, on a
+    /// front reading the millisecond precompile, the head's milliseconds and 450 ms.
     next: Vec<At>,
     /// The block after it at each time it may carry, asked of the listings that carry.
     after: Vec<At>,
@@ -1338,13 +1396,27 @@ impl NextMoments {
                     time: after_time,
                     ms: after_time.saturating_mul(1000),
                     exact: false,
-                    base_time: None,
+                    sub: None,
                 };
                 Self {
                     next_until_ms: target.ms.saturating_add(1),
                     after_until_ms: after.ms.saturating_add(1),
                     next: vec![target],
                     after: vec![after],
+                }
+            }
+            // The front reads each block's own milliseconds: the next block lands at the head's
+            // and one block time, the block after at two, each read there alone.
+            Cadence::Blocks { block_ms } if head.reads_precompile() => {
+                let next_ms = head_ms.saturating_add(block_ms);
+                let after_ms = next_ms.saturating_add(block_ms);
+                Self {
+                    next: vec![head.at_ms(number, next_ms).read_at()],
+                    after: vec![head
+                        .at_ms(number.saturating_add(1), after_ms)
+                        .read_at()],
+                    next_until_ms: next_ms.saturating_add(1),
+                    after_until_ms: after_ms.saturating_add(1),
                 }
             }
             Cadence::Blocks { block_ms } => {
@@ -1681,8 +1753,13 @@ impl DoorsReader {
     /// a size served only where both fill it by one path, at the lesser output. A side lives
     /// until the head's milliseconds and one block, 450 ms, or two where it carries. The head's
     /// header must name its milliseconds, and its parent's must be 450 ms before them: otherwise
-    /// the read serves nothing ([`Self::on_cadence`]). The front's clock mode 3 reads the block's
-    /// second there while the millisecond precompile answers nothing, and is served as mode 0 is.
+    /// the read serves nothing ([`Self::on_cadence`]). The front's clock mode 3 reads the
+    /// millisecond precompile there, as it does on mainnet: the next block is then sampled at the
+    /// head's milliseconds and 450 ms, and the block after at 900 ms, each under a block override
+    /// whose `prevRandao` sets the precompile's sub-second ([`SubSecond::Precompile`]). A head at
+    /// which the precompile read other milliseconds than its header names serves nothing
+    /// ([`PollOutcome::ClockUnknown`]). Where the precompile answers nothing, mode 3 reads the
+    /// block's second and is served as mode 0 is.
     async fn read_next_block(
         &self,
         next_block: &NextBlockReader,
@@ -1771,6 +1848,21 @@ impl DoorsReader {
             Cadence::Slots => None,
             Cadence::Blocks { block_ms } => {
                 match self.on_cadence(head.number, head_ms, head_spacing_ms, block_ms) {
+                    // A front reading the millisecond precompile read the head at the very
+                    // milliseconds its header names; otherwise the node's precompile and its
+                    // header disagree, and the next block's clock cannot be told.
+                    Some(head_ms) if head.reads_precompile() && head.ms != head_ms => {
+                        debug!(
+                            front = %self.front,
+                            head = head.number,
+                            precompile_ms = head.ms,
+                            header_ms = head_ms,
+                            "serving no listing: the millisecond precompile read the head at \
+                             other milliseconds than its header names"
+                        );
+                        read.outcome = PollOutcome::ClockUnknown;
+                        return Ok(read);
+                    }
                     Some(head_ms) => Some(head_ms),
                     None => {
                         read.outcome = PollOutcome::OffCadence;
@@ -1780,6 +1872,20 @@ impl DoorsReader {
             }
         };
         read.head_ms = head_ms;
+        // A front reading the millisecond precompile reads the next block's own milliseconds,
+        // the head's and one block time, which its doors are opened and sampled at.
+        let clock = match (next_block.cadence, head_ms) {
+            (Cadence::Blocks { block_ms }, Some(head_ms)) if head.reads_precompile() => {
+                let clock = head.at_ms(next.number, head_ms.saturating_add(block_ms));
+                read.until_ms = clock.ms.saturating_add(1);
+                #[cfg(test)]
+                {
+                    read.clock = clock;
+                }
+                clock
+            }
+            _ => clock,
+        };
         let moments = NextMoments::new(
             next_block.cadence,
             &head,
@@ -2362,8 +2468,8 @@ impl DoorsReader {
         if self.next_block.is_none() {
             calls.push(call(BASE_TIME, timestampMsCall {}.abi_encode()));
         }
-        // BNB Chain's millisecond precompile, which its fronts' clock mode 3 reads: served only
-        // while it answers nothing. Asked as the front asks it.
+        // BNB Chain's millisecond precompile, which its fronts' clock mode 3 reads. Asked as the
+        // front asks it.
         if self.chain == Chain::Bsc {
             calls.push(call(MS_PRECOMPILE, timestampMsCall {}.abi_encode()));
         }
@@ -2467,18 +2573,17 @@ impl DoorsReader {
             }
         }
         let timing = setting::<clockCall>(clock, "front's clock")?;
-        // On BNB Chain mode 3 reads the block's second while the precompile answers nothing, as
-        // mode 0 does: the next block is sampled at its second. Once it answers, the front reads
-        // the block's milliseconds, which no block override sets, and nothing is served.
-        let reads_seal = timing.clockMode == U256::from(CLOCK_SEAL) ||
-            (timing.clockMode == U256::from(CLOCK_PRECOMPILE) &&
-                precompile
-                    .is_some_and(|answer| answer.success && answer.returnData.is_empty()));
-        if self.next_block.is_some() && !reads_seal {
+        // A front on Ethereum reads the block's second (mode 0); one on BNB Chain that or the
+        // millisecond precompile (mode 3), whose sub-second a block override sets (see
+        // [`SubSecond::Precompile`]).
+        let precompile_mode = timing.clockMode == U256::from(CLOCK_PRECOMPILE);
+        if self.next_block.is_some() &&
+            timing.clockMode != U256::from(CLOCK_SEAL) &&
+            !(precompile_mode && self.chain == Chain::Bsc)
+        {
             return Err(FeedError::Fatal(format!(
-                "Efficient PropAMM: the front's clock mode {} does not read the block's second, \
-                 the one a front on Ethereum runs and a front on BNB Chain reads until its \
-                 millisecond precompile answers",
+                "Efficient PropAMM: the front's clock mode {} is not one a front on Ethereum (0) \
+                 or BNB Chain (0 or 3) runs",
                 timing.clockMode
             )));
         }
@@ -2492,6 +2597,25 @@ impl DoorsReader {
             to_u64(setting::<getBlockNumberCall>(block_number, "block number")?, "block number")?;
         let timestamp =
             to_u64(setting::<getCurrentBlockTimestampCall>(timestamp, "timestamp")?, "timestamp")?;
+        // In mode 3 the front reads the precompile's answer where it falls in the block's second,
+        // as on mainnet, and the block's second where it answers nothing. Any other answer (a
+        // failed call, a short word, a time of another second) the front would read as the
+        // block's second at this block, but what the precompile answers under a block override
+        // cannot be told from it: the poll fails, and nothing is served while the node answers
+        // so.
+        let precompile = precompile.filter(|_| precompile_mode);
+        if let Some(answer) = precompile {
+            let silent = answer.success && answer.returnData.is_empty();
+            let in_second = ms_reading(answer).is_some_and(|ms| ms / 1000 == timestamp);
+            if !silent && !in_second {
+                return Err(FeedError::Connection(format!(
+                    "Efficient PropAMM: BNB Chain's millisecond precompile answered {:?} (success \
+                     {}) at block {block_number}, neither nothing nor a time in the block's \
+                     second {timestamp}: the front's clock at the next block cannot be told",
+                    answer.returnData, answer.success
+                )));
+            }
+        }
         let mut found = Vec::new();
         // Counted by reason only on a chain whose builders land makers' updates (Ethereum, BNB
         // Chain): Base's listings left out go uncounted.
@@ -2613,10 +2737,11 @@ impl DoorsReader {
             });
         }
         let clock = FrontClock::new(&timing, block_number, timestamp, None);
-        let source_ms = clock
-            .source()
-            .and_then(|_| base_time.first())
-            .and_then(ms_reading);
+        let source_ms = match clock.source() {
+            None => None,
+            Some(source) if source == MS_PRECOMPILE => precompile.and_then(ms_reading),
+            Some(_) => base_time.first().and_then(ms_reading),
+        };
         Ok((FrontClock::new(&timing, block_number, timestamp, source_ms), found, highest))
     }
 
@@ -3971,6 +4096,7 @@ impl DoorsReader {
                             BlockOverride {
                                 number: U64::from(at.number),
                                 time: U64::from(at.time),
+                                prev_randao: at.prev_randao(),
                             },
                         ),
                     ),
@@ -4208,18 +4334,23 @@ impl DoorsReader {
     }
 
     /// The calls that open each `aggregate3` run under a block override, from which the front's
-    /// clock under it is computed: the block number and the timestamp, and on Base the front's
-    /// millisecond source (BaseTime where its clock reads none). A front on a chain whose builders
-    /// land makers' updates reads the block's second, and BaseTime is not called there.
+    /// clock under it is computed: the block number and the timestamp, and the front's
+    /// millisecond source. On Base that is BaseTime, also where the front's clock reads none. On
+    /// a chain whose builders land makers' updates it is the front's own source alone: BNB
+    /// Chain's millisecond precompile in mode 3, none in mode 0 (Ethereum's only mode), and
+    /// BaseTime is never called there.
     fn override_checks(&self, clock: Option<&FrontClock>) -> Vec<Call3> {
         let mut checks = vec![
             call(MULTICALL3_ADDRESS, getBlockNumberCall {}.abi_encode()),
             call(MULTICALL3_ADDRESS, getCurrentBlockTimestampCall {}.abi_encode()),
         ];
-        if self.next_block.is_none() {
-            let source = clock
-                .and_then(FrontClock::source)
-                .unwrap_or(BASE_TIME);
+        let source = clock.and_then(FrontClock::source);
+        let source = if self.next_block.is_none() {
+            Some(source.unwrap_or(BASE_TIME))
+        } else {
+            source
+        };
+        if let Some(source) = source {
             checks.push(call(source, timestampMsCall {}.abi_encode()));
         }
         checks
@@ -4403,7 +4534,7 @@ fn field(value: U256, shift: usize, bits: usize) -> u64 {
 /// stores the sub-second it adds to the block's second, set to `at`'s, where `at` reads BaseTime;
 /// none otherwise.
 pub(super) fn state_override(at: &At) -> serde_json::Value {
-    let Some(sub) = at.base_time else {
+    let Some(SubSecond::BaseTime(sub)) = at.sub else {
         return serde_json::Value::Null;
     };
     let diff = serde_json::Map::from_iter([(
@@ -5088,12 +5219,18 @@ mod tests {
     }
 
     fn at(number: u64, time: u64, ms: u64, exact: bool) -> At {
-        At { number, time, ms, exact, base_time: None }
+        At { number, time, ms, exact, sub: None }
     }
 
     /// A block at which the front reads BaseTime, its stored sub-second set to the block's own.
     fn at_base_time(number: u64, ms: u64) -> At {
-        At { number, time: ms / 1000, ms, exact: true, base_time: Some(ms % 1000) }
+        At {
+            number,
+            time: ms / 1000,
+            ms,
+            exact: true,
+            sub: Some(SubSecond::BaseTime(ms % 1000)),
+        }
     }
 
     /// Counting 200 ms a block from block 100 at 1,000,000 ms, block 112 is at 1,002,400 ms, in
@@ -5282,6 +5419,101 @@ mod tests {
         assert!(runs_at(&checks(120, 1_004, 1_004_000), &target, Some(&clock)));
         assert!(!runs_at(&checks(112, 1_004, 1_004_400), &target, Some(&clock)));
         assert!(!runs_at(&checks(120, 1_002, 1_002_400), &target, Some(&clock)));
+    }
+
+    /// The front's clock in mode 3, BNB Chain's millisecond precompile.
+    fn precompile_timing() -> Timing {
+        Timing { clockMode: U256::from(CLOCK_PRECOMPILE), ..timing(100, 1_000_000) }
+    }
+
+    /// A front in mode 3 reads the precompile where it answers within the block's second, and
+    /// the block's second where it answers nothing. A later block whose precompile answers its
+    /// own milliseconds is read there, the precompile's sub-second set by the override; a block
+    /// read at its second sets nothing.
+    #[test]
+    fn a_precompile_clock_reads_a_later_block_at_its_own_milliseconds() {
+        let clock = FrontClock::new(&precompile_timing(), 112, 1_005, Some(1_005_300));
+        let silent = FrontClock::new(&precompile_timing(), 112, 1_005, None);
+
+        assert!(clock.reads_precompile());
+        assert_eq!((clock.ms(), clock.exact), (1_005_300, true));
+        assert!(!silent.reads_precompile());
+        assert_eq!(silent.read_at(), at(112, 1_005, 1_005_000, false));
+        assert_eq!(silent.at_block(113, 1_005).read_at(), at(113, 1_005, 1_005_000, false));
+        let next = clock.at_ms(113, 1_005_750).read_at();
+        assert_eq!(
+            next,
+            At {
+                number: 113,
+                time: 1_005,
+                ms: 1_005_750,
+                exact: true,
+                sub: Some(SubSecond::Precompile(750)),
+            }
+        );
+        assert_eq!(
+            clock.at_ms(114, 1_006_200).read_at(),
+            At {
+                number: 114,
+                time: 1_006,
+                ms: 1_006_200,
+                exact: true,
+                sub: Some(SubSecond::Precompile(200)),
+            }
+        );
+        assert_eq!(state_override(&next), serde_json::Value::Null);
+    }
+
+    /// A block override names `prevRandao` only where the block's clock reads the precompile,
+    /// the block's sub-second in its low eight bytes.
+    #[test]
+    fn only_a_precompile_reading_sets_prev_randao() {
+        let override_of = |at: &At| {
+            serde_json::to_value(BlockOverride {
+                number: U64::from(at.number),
+                time: U64::from(at.time),
+                prev_randao: at.prev_randao(),
+            })
+            .unwrap()
+        };
+        let precompile = FrontClock::new(&precompile_timing(), 112, 1_005, Some(1_005_300))
+            .at_ms(113, 1_005_750)
+            .read_at();
+
+        assert_eq!(
+            override_of(&precompile),
+            serde_json::json!({
+                "number": "0x71",
+                "time": "0x3ed",
+                "prevRandao": "0x00000000000000000000000000000000000000000000000000000000000002ee",
+            })
+        );
+        assert_eq!(
+            override_of(&at_base_time(113, 1_005_800)),
+            serde_json::json!({ "number": "0x71", "time": "0x3ed" })
+        );
+        assert_eq!(
+            override_of(&at(113, 1_005, 1_005_000, false)),
+            serde_json::json!({ "number": "0x71", "time": "0x3ed" })
+        );
+    }
+
+    /// Under an override of a block whose clock reads the precompile, the precompile must answer
+    /// that block's own milliseconds: a node that ignores `prevRandao` answers the start of the
+    /// second, and the override does not hold; nor does one whose precompile is not read.
+    #[test]
+    fn an_override_holds_only_where_the_precompile_reads_as_asked() {
+        let next = FrontClock::new(&precompile_timing(), 112, 1_005, Some(1_005_300))
+            .at_ms(113, 1_005_750);
+        let target = next.read_at();
+        let answer = |value: u64| Call3Result {
+            success: true,
+            returnData: U256::from(value).abi_encode().into(),
+        };
+
+        assert!(runs_at(&[answer(113), answer(1_005), answer(1_005_750)], &target, Some(&next)));
+        assert!(!runs_at(&[answer(113), answer(1_005), answer(1_005_000)], &target, Some(&next)));
+        assert!(!runs_at(&[answer(113), answer(1_005)], &target, Some(&next)));
     }
 
     /// The selectors of the door surface, as the door's interface lists them.

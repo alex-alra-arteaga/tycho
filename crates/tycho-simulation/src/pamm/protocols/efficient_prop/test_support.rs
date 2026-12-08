@@ -1082,8 +1082,8 @@ pub(super) struct FakeNode {
     /// The hash the latest block's parent's header answers: the one the latest block's header
     /// names as its parent, [`PARENT_HASH`], by default.
     pub parent_hash: B256,
-    /// What BNB Chain's millisecond precompile at `0x70` answers, ms; `None` for no code.
-    pub ms_precompile: Option<u64>,
+    /// What BNB Chain's millisecond precompile at `0x70` answers.
+    pub precompile: FakePrecompile,
     /// What the node does with a request naming its block by that hash.
     pub hash_pins: HashPins,
     /// The front's implementation as a request naming its block by that hash reads it, where
@@ -1280,6 +1280,23 @@ pub(super) enum HashPins {
     Unknown,
 }
 
+/// What BNB Chain's millisecond precompile at `0x70` answers a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FakePrecompile {
+    /// Nothing, as before the upgrade that gave BNB Chain the precompile.
+    Silent,
+    /// The milliseconds of the call's block, as BNB Chain's nodes answer (read from a public
+    /// node on 8 Dec 2026): at the node's block those its header names ([`FakeNode::head_ms`]),
+    /// and under a block override the override's second and the sub-second its `prevRandao`
+    /// holds in its low eight bytes, zero where it holds none.
+    BlockMs,
+    /// As [`Self::BlockMs`], but under a block override the override's second alone, as a node
+    /// that ignores `prevRandao`.
+    NoRandao,
+    /// These milliseconds in every call, whatever its block.
+    Fixed(u64),
+}
+
 /// What a node does with an `eth_call`'s block override.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Overrides {
@@ -1326,7 +1343,7 @@ impl FakeNode {
             head_ms: None,
             head_spacing_ms: Some(450),
             parent_hash: PARENT_HASH,
-            ms_precompile: None,
+            precompile: FakePrecompile::Silent,
             hash_pins: HashPins::Taken,
             implementation_by_hash: None,
             door_quotes: Arc::default(),
@@ -1355,8 +1372,9 @@ impl FakeNode {
 
     /// A node of BNB Chain: as [`Self::ethereum`], its latest block [`ETHEREUM_BLOCK`] made at
     /// [`ETHEREUM_NEXT_TIME`] and [`BNB_HEAD_SUB_MS`] (named in its header), a block every
-    /// 450 ms, and the front in clock mode 3 with no code at the millisecond precompile, so it
-    /// reads each block's second.
+    /// 450 ms, and the front in clock mode 3 with the millisecond precompile answering nothing,
+    /// as before the upgrade that gave BNB Chain one, so it reads each block's second. A test of
+    /// the chain as it stands sets [`FakePrecompile::BlockMs`].
     pub(super) fn bnb(listings: Vec<FakeListing>) -> Self {
         Self {
             timestamp: ETHEREUM_NEXT_TIME,
@@ -1699,6 +1717,17 @@ impl FakeNode {
         let block_overridden = request["params"]
             .get(3)
             .is_some_and(|block| !block.is_null());
+        // On BNB Chain the third field is the sub-second the call's block holds, which the
+        // millisecond precompile adds to its second: the head's at the node's block.
+        let bnb = self.chain_id == Chain::Bsc.id();
+        if bnb {
+            at.2 = self
+                .head_ms
+                .and_then(|ms| ms.checked_sub(self.timestamp * 1000));
+        }
+        // Whether the call's block is the override's, not the node's.
+        let mut moved = false;
+        let mut randao = None;
         if let Some(block) = request["params"]
             .get(3)
             .filter(|block| !block.is_null())
@@ -1708,6 +1737,14 @@ impl FakeNode {
                 let hex = block[name].as_str().unwrap();
                 u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap()
             };
+            randao = block
+                .get("prevRandao")
+                .and_then(|word| word.as_str())
+                .map(|word| {
+                    let word = word.parse::<B256>().unwrap();
+                    u64::from_be_bytes(<[u8; 8]>::try_from(&word[24..]).unwrap())
+                });
+            assert!(bnb || randao.is_none(), "a prevRandao set off BNB Chain");
             if self
                 .refused_blocks
                 .contains(&field("number"))
@@ -1721,6 +1758,7 @@ impl FakeNode {
             match self.overrides {
                 Overrides::Honoured => {
                     at = (field("number"), field("time"), state.or(at.2));
+                    moved = true;
                     assert!(
                         at.0 >= self.block && at.1 >= self.timestamp,
                         "an override back in time"
@@ -1729,9 +1767,11 @@ impl FakeNode {
                 Overrides::TimeOnly => {
                     at.1 = field("time");
                     at.2 = state.or(at.2);
+                    moved = true;
                 }
                 Overrides::OddBlocksOnly if field("number") % 2 == 1 => {
                     at = (field("number"), field("time"), state.or(at.2));
+                    moved = true;
                 }
                 Overrides::Refused | Overrides::OddBlocksOnly => {
                     return serde_json::json!({
@@ -1742,6 +1782,12 @@ impl FakeNode {
                 }
                 Overrides::Ignored => {}
             }
+        }
+        if bnb && moved {
+            at.2 = match self.precompile {
+                FakePrecompile::NoRandao => None,
+                _ => randao,
+            };
         }
         let input = request["params"][0]["input"]
             .as_str()
@@ -1835,9 +1881,32 @@ impl FakeNode {
                     listing.fence != FENCE_NONE &&
                     listing
                         .carried_until_ms
-                        .is_none_or(|until| {
-                            self.clock.ms_with(at.0, at.1, at.2) <= until
-                        })))
+                        .is_none_or(|until| self.front_ms(at) <= until)))
+    }
+
+    /// What BNB Chain's millisecond precompile answers in a call at block `at`, ms, the third
+    /// field being the sub-second the block holds (see [`FakePrecompile`]).
+    fn precompile_ms(&self, at: (u64, u64, Option<u64>)) -> Option<u64> {
+        match self.precompile {
+            FakePrecompile::Silent => None,
+            FakePrecompile::BlockMs | FakePrecompile::NoRandao => {
+                Some(at.1 * 1000 + at.2.unwrap_or_default())
+            }
+            FakePrecompile::Fixed(ms) => Some(ms),
+        }
+    }
+
+    /// The front's clock in a call at block `at`, ms, as `PropAMMClock.read` reads it: on BNB
+    /// Chain in mode 3 the millisecond precompile's answer where it falls in the block's second,
+    /// else the block's second, as in its other modes; on any other chain as the fake clock
+    /// reads it ([`FakeClock::ms_with`]).
+    fn front_ms(&self, at: (u64, u64, Option<u64>)) -> u64 {
+        if self.chain_id != Chain::Bsc.id() {
+            return self.clock.ms_with(at.0, at.1, at.2);
+        }
+        self.precompile_ms(at)
+            .filter(|ms| self.clock.mode == 3 && ms / 1000 == at.1)
+            .unwrap_or(at.1 * 1000)
     }
 
     /// A desk's desk word at the latest block: its epoch and whether it is stopped.
@@ -1870,7 +1939,7 @@ impl FakeNode {
                 "the precompile is asked as the front asks it"
             );
             return Some(
-                self.ms_precompile
+                self.precompile_ms(at)
                     .map(|ms| U256::from(ms).abi_encode())
                     .unwrap_or_default(),
             );
@@ -1947,7 +2016,7 @@ impl FakeNode {
                 if self.lands_in_block && !self.word_fresh(listing, at, landings) {
                     return Some(U256::ZERO.abi_encode());
                 }
-                let ms = self.clock.ms_with(at.0, at.1, at.2);
+                let ms = self.front_ms(at);
                 return Some(
                     listing
                         .plan_at(call.tokenIn, call.tokenOut, call.amountIn, ms)
@@ -2012,12 +2081,7 @@ impl FakeNode {
                     return None;
                 }
                 listing
-                    .quote_at(
-                        call.tokenIn,
-                        call.tokenOut,
-                        call.amountIn,
-                        self.clock.ms_with(at.0, at.1, at.2),
-                    )?
+                    .quote_at(call.tokenIn, call.tokenOut, call.amountIn, self.front_ms(at))?
                     .saturating_sub(self.head_dust())
                     .abi_encode()
             }

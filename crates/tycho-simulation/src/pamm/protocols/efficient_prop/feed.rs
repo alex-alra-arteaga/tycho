@@ -9628,7 +9628,7 @@ mod tests {
         mod bnb {
             use super::*;
             use crate::pamm::protocols::efficient_prop::test_support::{
-                BNB_GAS_PRICE_WEI, BNB_HEAD_SUB_MS, PARENT_HASH,
+                FakePrecompile, BNB_GAS_PRICE_WEI, BNB_HEAD_SUB_MS, PARENT_HASH,
             };
 
             /// The fake node's latest block's milliseconds.
@@ -10032,25 +10032,26 @@ mod tests {
                 );
             }
 
-            /// Once BNB Chain's millisecond precompile answers, a front in clock mode 3 reads the
-            /// block's milliseconds, which no block override sets: the feed ends rather than
-            /// sample a block at a time it does not land at. A front in mode 0 is served
-            /// whatever the precompile answers.
+            /// A front in clock mode 3 is served whether BNB Chain's millisecond precompile
+            /// answers the block's milliseconds, as it does on mainnet, or nothing, as before the
+            /// upgrade that gave the chain one; a front in mode 0 whatever it answers. A front on
+            /// any other clock ends the feed.
             #[rstest]
-            #[case::mode_3_precompile_silent(3, None, true)]
-            #[case::mode_3_precompile_answers(3, Some(HEAD_MS), false)]
-            #[case::mode_0_precompile_answers(0, Some(HEAD_MS), true)]
-            #[case::mode_2(2, None, false)]
+            #[case::mode_3_precompile_silent(3, FakePrecompile::Silent, true)]
+            #[case::mode_3_precompile_answers(3, FakePrecompile::BlockMs, true)]
+            #[case::mode_0_precompile_answers(0, FakePrecompile::BlockMs, true)]
+            #[case::mode_2(2, FakePrecompile::Silent, false)]
+            #[case::mode_2_precompile_answers(2, FakePrecompile::BlockMs, false)]
             #[tokio::test]
-            async fn a_bnb_front_is_served_while_its_clock_reads_the_second(
+            async fn a_bnb_front_is_served_on_either_clock_it_runs(
                 #[case] mode: u64,
-                #[case] precompile: Option<u64>,
+                #[case] precompile: FakePrecompile,
                 #[case] served: bool,
             ) {
                 let listing = FakeListing::ethereum(1);
                 let mut node = FakeNode::bnb(vec![listing]);
                 node.clock.mode = mode;
-                node.ms_precompile = precompile;
+                node.precompile = precompile;
 
                 let books = bnb_fetch(node, vec![bnb_map(&[(1, false)])], NOW_MS).await;
 
@@ -10061,6 +10062,92 @@ mod tests {
                         assert!(matches!(error, FeedError::Fatal(_)), "{error}");
                     }
                 }
+            }
+
+            /// Where the front reads the precompile, as on mainnet, the next block is quoted at
+            /// the head's milliseconds and 450 ms alone, and through the block after at 900 ms:
+            /// the door's quotes there, where the bid's drift makes the later the lesser, each
+            /// side living as long as on a front reading the block's second.
+            #[rstest]
+            #[case::the_next_block(false, HEAD_MS + 450, HEAD_MS + 450 + 1 - 100)]
+            #[case::through_the_block_after(true, HEAD_MS + 900, HEAD_MS + 900 + 1 - 100)]
+            #[tokio::test]
+            async fn a_bnb_front_reading_the_precompile_quotes_each_block_at_its_milliseconds(
+                #[case] carries: bool,
+                #[case] least_ms: u64,
+                #[case] until_ms: u64,
+            ) {
+                let listing = FakeListing {
+                    carry: carries,
+                    aging: FakeAging { bid_drift: 10, ..FakeAging::default() },
+                    ..FakeListing::ethereum(1)
+                };
+                let mut node = FakeNode::bnb(vec![listing.clone()]);
+                node.precompile = FakePrecompile::BlockMs;
+
+                let books = bnb_fetch(node, vec![bnb_map(&[(1, carries)])], NOW_MS)
+                    .await
+                    .unwrap();
+
+                let state = state_for(&books, &listing);
+                let bid = samples(state, SwapDirection::BaseToQuote);
+                assert!(!bid.is_empty());
+                let at_least_ms: Vec<_> = bid
+                    .iter()
+                    .map(|&(amount, _)| {
+                        let quoted = listing
+                            .quote_at(listing.base, listing.quote, amount, least_ms)
+                            .unwrap();
+                        (amount, quoted)
+                    })
+                    .collect();
+                assert_eq!(bid, at_least_ms);
+                // Not the start of either second, which a front reading the second is quoted at.
+                assert_ne!(bid, door_quotes(&listing, &bid, true, ETHEREUM_NEXT_TIME + 1));
+                assert_eq!(
+                    state
+                        .side_until(SwapDirection::BaseToQuote)
+                        .unwrap()
+                        .unix_ms,
+                    until_ms
+                );
+            }
+
+            /// A head at which the precompile reads other milliseconds than its header names
+            /// leaves the next block's clock unknown: nothing is served, and the feed runs on.
+            #[tokio::test]
+            async fn a_bnb_head_whose_precompile_and_header_disagree_serves_nothing() {
+                let listing = FakeListing::ethereum(1);
+                let mut node = FakeNode::bnb(vec![listing]);
+                node.precompile = FakePrecompile::Fixed(HEAD_MS - 100);
+
+                let books = bnb_fetch(node, vec![bnb_map(&[(1, false)])], NOW_MS)
+                    .await
+                    .unwrap();
+
+                assert!(books.is_empty());
+            }
+
+            /// A node whose precompile, under a block override, answers another time than the
+            /// read set (one that ignores `prevRandao`), or one whose precompile answers neither
+            /// nothing nor a time in the head's second, fails the poll: the doors' answers would
+            /// be read at a time the front does not read in the block. The feed is not ended.
+            #[rstest]
+            #[case::prev_randao_ignored(FakePrecompile::NoRandao)]
+            #[case::another_second(FakePrecompile::Fixed(HEAD_MS + 1_000))]
+            #[tokio::test]
+            async fn a_bnb_precompile_answering_another_time_fails_the_poll(
+                #[case] precompile: FakePrecompile,
+            ) {
+                let listing = FakeListing::ethereum(1);
+                let mut node = FakeNode::bnb(vec![listing]);
+                node.precompile = precompile;
+
+                let error = bnb_fetch(node, vec![bnb_map(&[(1, false)])], NOW_MS)
+                    .await
+                    .unwrap_err();
+
+                assert!(matches!(error, FeedError::Connection(_)), "{error}");
             }
 
             /// BNB Chain needs a state URL and the builder layout, as Ethereum does, and is not
@@ -10366,11 +10453,12 @@ mod tests {
 
         /// Reads BNB Chain's front through a node and holds it to the preset: the implementation
         /// the proxy runs and its code's hash, the front's `CELL_CODEHASH`, desk 1's contract where
-        /// the preset places it, and a clock reading the block's second (mode 3, with the
-        /// millisecond precompile answering nothing). Where the listing-door factory has code, its
-        /// `FRONT` must be the front. A poll needs a state URL serving chain 56, which none does
-        /// yet, so this reads the values directly. Set `EFFICIENT_PROP_BNB_RPC` to a BNB Chain
-        /// node.
+        /// the preset places it, and a clock in mode 3, with the millisecond precompile answering
+        /// the latest block's milliseconds, and under a block override the sub-second its
+        /// `prevRandao` holds, which the feed's reads rely on. Where the listing-door factory has
+        /// code, its `FRONT` must be the front. A poll needs a state URL serving chain 56, which
+        /// none does yet, so this reads the values directly. Set `EFFICIENT_PROP_BNB_RPC` to a BNB
+        /// Chain node.
         #[tokio::test]
         #[ignore = "reads BNB Chain mainnet; set EFFICIENT_PROP_BNB_RPC"]
         async fn live_bnb_front_is_the_preset() {
@@ -10447,13 +10535,38 @@ mod tests {
                     .clockMode,
                 U256::from(3)
             );
-            let precompile = call(
-                address!("0000000000000000000000000000000000000070"),
-                timestampMsCall {}.abi_encode(),
-            )
-            .await
-            .unwrap();
-            assert!(precompile.is_empty(), "the millisecond precompile answers");
+            let latest: serde_json::Value = provider
+                .raw_request("eth_getBlockByNumber".into(), ("latest", false))
+                .await
+                .unwrap();
+            let hex_u64 =
+                |value: &serde_json::Value| u64::from_str_radix(&value.as_str().unwrap()[2..], 16);
+            let head = hex_u64(&latest["number"]).unwrap();
+            let head_ms = hex_u64(&latest["milliTimestamp"]).unwrap();
+            let precompile = address!("0000000000000000000000000000000000000070");
+            let request = TransactionRequest::default()
+                .to(precompile)
+                .input(AlloyBytes::from(timestampMsCall {}.abi_encode()).into());
+            let at_head: AlloyBytes = provider
+                .raw_request("eth_call".into(), (request.clone(), format!("{head:#x}")))
+                .await
+                .unwrap();
+            assert_eq!(U256::from_be_slice(&at_head), U256::from(head_ms));
+            // The next block's second, and a sub-second in `prevRandao`'s low eight bytes.
+            let (time, sub) = (head_ms / 1000 + 1, 450u64);
+            let block = serde_json::json!({
+                "number": format!("{:#x}", head + 1),
+                "time": format!("{time:#x}"),
+                "prevRandao": B256::from(U256::from(sub)).to_string(),
+            });
+            let overridden: AlloyBytes = provider
+                .raw_request(
+                    "eth_call".into(),
+                    (request, format!("{head:#x}"), serde_json::Value::Null, block),
+                )
+                .await
+                .unwrap();
+            assert_eq!(U256::from_be_slice(&overridden), U256::from(time * 1000 + sub));
             if provider
                 .get_code_at(factory)
                 .await
