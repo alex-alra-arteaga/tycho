@@ -2753,14 +2753,15 @@ mod tests {
     /// the feed named it by, else by its number (the one before the priced block's); any other
     /// book update on the latest block.
     #[rstest]
-    #[case::by_hash(Some(Some(B256::repeat_byte(0xb1))), BlockId::hash(B256::repeat_byte(0xb1)))]
-    #[case::by_number(Some(None), BlockId::number(100))]
-    #[case::not_priced(None, BlockId::latest())]
+    #[case::by_hash(true, Some(B256::repeat_byte(0xb1)), BlockId::hash(B256::repeat_byte(0xb1)))]
+    #[case::by_number(true, None, BlockId::number(100))]
+    #[case::not_priced(false, None, BlockId::latest())]
     fn a_priced_book_set_is_simulated_on_the_block_the_feed_read(
-        #[case] priced: Option<Option<B256>>,
+        #[case] priced: bool,
+        #[case] head_hash: Option<B256>,
         #[case] expected: BlockId,
     ) {
-        let priced = priced.map(priced_block);
+        let priced = priced.then(|| priced_block(head_hash));
 
         assert_eq!(fetched_block_id(priced.as_ref()), expected);
     }
