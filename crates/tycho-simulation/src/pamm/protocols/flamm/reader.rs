@@ -260,7 +260,7 @@ pub(super) const LEV_STATE_SELECTOR: [u8; 4] = [0xd3, 0x8f, 0x9b, 0xd9];
 /// (`66d39ea2`) and BNB Chain (`a13be768`) hold unchanged; its runtime is the hook class
 /// `0x9804395d…` the gas table measures. No pool priced by such a hook is deployed on any of the
 /// three chains, so no hook address is named here and no answer of a deployed hook was compared
-/// (see the module's "What this integration depends on").
+/// (see the flamm module's "What this integration depends on").
 const PARAMS_SPREAD: usize = 27;
 const PARAMS_SPREAD_DN: usize = 28;
 const PARAMS_UP_CAP: usize = 29;
@@ -2084,6 +2084,92 @@ mod tests {
             }
             function quotePair(PairRequest calldata r) external view returns (PairFill memory);
             function levState(PairRequest calldata r) external view returns (State memory st);
+        }
+    }
+
+    /// The deployed pool's answers, as a node gave them on Ethereum at block 26,587,316
+    /// (`testdata/recorded_ethereum_26587316.json`), decode with the reader's own ABI: its hook
+    /// (the Efficient PropAMM front, which the factory lists as one) and feed, its lane (on, so a
+    /// front prices it), its token count and trade mask, its hook pair's configs (11 words each),
+    /// its lending router's three venue records (13 words each) and their actions, and the feed's
+    /// prices of the pair; and the factory's array sits where the reader pages it. The pool is
+    /// not one this feed serves: no recording of a served pool exists (see the flamm module's "What this
+    /// integration depends on").
+    #[test]
+    fn the_deployed_pools_answers_decode_as_the_reader_reads_them() {
+        use alloy::primitives::address;
+
+        use crate::pamm::protocols::flamm::test_support::Recording;
+
+        let recording: Recording =
+            serde_json::from_str(include_str!("testdata/recorded_ethereum_26587316.json")).unwrap();
+        assert_eq!(recording.pools.len(), 1);
+        let pool = recording.pools[0];
+        assert_eq!(
+            recording.word(recording.factory, U256::from(POOLS_SLOT)),
+            Some(B256::with_last_byte(1))
+        );
+        assert_eq!(
+            recording
+                .word(recording.factory, pool_entry_slot(0))
+                .map(Address::from_word),
+            Some(pool)
+        );
+        assert!(isPoolCall::abi_decode_returns(recording.call("factory isPool(pool 0)")).unwrap());
+
+        let hooks = hooksCall::abi_decode_returns(recording.call("pool hooks()")).unwrap();
+        assert_eq!(hooks.hook, address!("0000000000403aeB66691063CC2fD42E71d6AcD6"));
+        assert!(isListedFrontCall::abi_decode_returns(
+            recording.call("factory isListedFront(hook)")
+        )
+        .unwrap());
+        let lane = laneCall::abi_decode_returns(recording.call("pool lane()")).unwrap();
+        assert_ne!(
+            (lane.laneConfig >> LANE_VERSION_SHIFT) & U256::from(LANE_VERSION_MASK),
+            U256::ZERO
+        );
+        let feed = priceFeedCall::abi_decode_returns(recording.call("pool priceFeed()")).unwrap();
+        assert_eq!(feed, address!("3222163c26a540b69ecF5C821D33B3A3f89B7372"));
+
+        let count = tokenCountCall::abi_decode_returns(recording.call("pool tokenCount()")).unwrap();
+        assert_eq!(count, U256::from(4));
+        let masks =
+            tradablePairsCall::abi_decode_returns(recording.call("pool tradablePairs()")).unwrap();
+        for (i, j) in HOOK_PAIR_DIRECTIONS {
+            assert_ne!(masks.tradable & trade_bit(i, j), U256::ZERO, "{i} for {j}");
+        }
+        for (t, token) in [
+            (0, address!("7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0")),
+            (1, address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2")),
+        ] {
+            let answer = recording.call(&format!("pool tokenConfig({t})"));
+            assert_eq!(answer.len(), 11 * 32);
+            let config = tokenConfigCall::abi_decode_returns(answer).unwrap();
+            assert_eq!((config.token, config.decimals), (token, 18));
+            let position = recording.call(&format!("pool position({t})"));
+            assert_eq!(position.len(), 4 * 32);
+            positionCall::abi_decode_returns(position).unwrap();
+        }
+        totalAssetsCall::abi_decode_returns(recording.call("pool totalAssets()")).unwrap();
+
+        let router = routerCall::abi_decode_returns(recording.call("pool router()")).unwrap();
+        assert_eq!(router, address!("F944e5466601991A8A5DBe9Fb72Be3e9Fd9D8fCD"));
+        let venues =
+            venueCountCall::abi_decode_returns(recording.call("router venueCount(pool)")).unwrap();
+        assert_eq!(venues, U256::from(3));
+        for k in 0..3 {
+            let answer = recording.call(&format!("router venue(pool, {k})"));
+            assert_eq!(answer.len(), 13 * 32);
+            venueCall::abi_decode_returns(answer).unwrap();
+            let actions = venueActionsCall::abi_decode_returns(
+                recording.call(&format!("router venueActions(pool, {k})")),
+            )
+            .unwrap();
+            assert_ne!(actions & CAN_REPAY, 0, "venue {k}");
+        }
+        for what in ["price feed peekUsd(token 0, wstETH)", "price feed peekUsd(token 1, WETH)"] {
+            let price = peekUsdCall::abi_decode_returns(recording.call(what)).unwrap();
+            assert!(price.ok && price.usdWad > U256::ZERO, "{what}");
         }
     }
 

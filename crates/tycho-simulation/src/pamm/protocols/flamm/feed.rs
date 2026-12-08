@@ -931,6 +931,59 @@ mod node_tests {
         assert!(!error.to_string().contains("secret_key"), "{error}");
     }
 
+    /// Discovery on the factory deployed on each chain, as a node answered its reads at a named
+    /// block (`testdata/recorded_ethereum_26587316.json`, `testdata/recorded_base_67824281.json`),
+    /// with the deployed build's hook class and Ethereum's pool feed on the lists. On Ethereum it
+    /// pages the factory's one pool out of its storage, reads that pool's hook, feed and lane as
+    /// deployed and finds its cheap lane on, so a front prices it: the pool rests unserved, set
+    /// aside for nothing. On Base the factory holds no pool, and its code shows it is a factory.
+    /// Either way the round ends with nothing to serve and nothing failed, and every read it made
+    /// is one the recording holds. No pool this feed serves is deployed on any chain (see the flamm
+    /// module's "What this integration depends on"), so no recording reaches the sampler or the
+    /// ladder's rule.
+    #[rstest]
+    #[case::ethereum(include_str!("testdata/recorded_ethereum_26587316.json"), Chain::Ethereum)]
+    #[case::base(include_str!("testdata/recorded_base_67824281.json"), Chain::Base)]
+    #[tokio::test]
+    async fn discovery_on_the_deployed_factories_serves_no_pool(
+        #[case] recording: &str,
+        #[case] chain: Chain,
+    ) {
+        let recording: fake::Recording = serde_json::from_str(recording).unwrap();
+        assert_eq!(recording.chain_id, chain.id());
+        assert!(!recording.block_hash.is_zero());
+        let (factory, block, pools) = (recording.factory, recording.block, recording.pools.clone());
+        let node = fake::RecordedNode::spawn(recording).await;
+        let class = alloy::primitives::b256!(
+            "9804395de191243414af1ea420d05dbac55a54c488ebf18ca55c19d3660deaf9"
+        );
+        let pool_feed = alloy::primitives::address!("3222163c26a540b69ecF5C821D33B3A3f89B7372");
+        let feed =
+            FlammFeedBuilder::new(BookFeedConfig { chain, ..config(0.0) }, node.server.url())
+                .factories(vec![bytes(factory)])
+                .hook_classes(vec![(class, HookShape::Everlong)])
+                .price_feeds(vec![bytes(pool_feed)])
+                .max_block_lag(None)
+                .build()
+                .unwrap();
+        let reader = &feed.source.reader;
+
+        reader
+            .discover(&mut Catalogue::default())
+            .await;
+        let read = reader
+            .read(block, tokio::time::Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        assert!(read.pools.is_empty());
+        assert!(!read.partial);
+        for pool in pools {
+            assert_eq!(reader.strikes(&pool), 0, "{pool} was set aside, not left unserved");
+        }
+        assert_eq!(node.unrecorded.load(Ordering::SeqCst), 0, "a read the recording does not hold");
+    }
+
     /// One round of discovery, then a poll.
     async fn first_poll(feed: &FlammFeed) -> Result<BookSnapshot<ReceivedAt>, FeedError> {
         feed.source

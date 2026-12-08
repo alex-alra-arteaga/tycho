@@ -93,7 +93,11 @@
 //! factory is not this one. The gas table's other two classes, `0x6d56a4c9…` (Ethereum and Base)
 //! and `0xcf746421…` (BNB Chain), were measured on forks and are not tied here to a source or an
 //! address. So the feed's tests run on fakes and on the sampler over a fake pool
-//! (`testdata/MaxOfTwoPool.sol`).
+//! (`testdata/MaxOfTwoPool.sol`), and on what the chains do answer: discovery's reads of the
+//! deployed factories and of the Ethereum pool, recorded at a named block
+//! (`testdata/recorded_ethereum_26587316.json`, `testdata/recorded_base_67824281.json`). No
+//! recording reaches the sampler or the ladder's rule (the `sampler_run` tests say what it would
+//! take).
 use alloy::primitives::{address, Address};
 use tycho_common::models::Chain;
 

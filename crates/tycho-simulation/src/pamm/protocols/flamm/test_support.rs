@@ -6,16 +6,17 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::Duration,
 };
 
 use alloy::{
-    primitives::{Address, FixedBytes, B256, U256},
+    primitives::{Address, Bytes as AlloyBytes, FixedBytes, B256, U256},
     sol_types::SolCall,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
@@ -483,6 +484,141 @@ fn input(tx: &Value) -> &str {
 /// A hex quantity.
 fn quantity(text: &str) -> Option<u64> {
     u64::from_str_radix(text.trim_start_matches("0x"), 16).ok()
+}
+
+/// What the reader reads of a deployed factory and its pools, as a node answered it at one block
+/// of a chain (`testdata/recorded_*.json`, each naming its block, its hash and the node it was
+/// read from): each storage word, code and `eth_call` answer, by the request that asked it. The
+/// recordings were made with `eth_getStorageAt`, `eth_getCode` and `eth_call` at that block, the
+/// request of each written beside its answer, so any of them can be asked again of an archive
+/// node.
+#[derive(Debug, Deserialize)]
+pub(super) struct Recording {
+    pub chain_id: u64,
+    pub block: u64,
+    pub block_hash: B256,
+    pub factory: Address,
+    pub pools: Vec<Address>,
+    pub storage: Vec<RecordedWord>,
+    pub code: Vec<RecordedCode>,
+    pub calls: Vec<RecordedCall>,
+}
+
+/// A storage word of a recording.
+#[derive(Debug, Deserialize)]
+pub(super) struct RecordedWord {
+    pub address: Address,
+    pub slot: U256,
+    pub value: B256,
+}
+
+/// An account's code in a recording.
+#[derive(Debug, Deserialize)]
+pub(super) struct RecordedCode {
+    pub address: Address,
+    pub code: AlloyBytes,
+}
+
+/// An `eth_call` of a recording: what it read, its target and data, and the node's answer.
+#[derive(Debug, Deserialize)]
+pub(super) struct RecordedCall {
+    pub what: String,
+    pub to: Address,
+    pub input: AlloyBytes,
+    pub result: AlloyBytes,
+}
+
+impl Recording {
+    /// The answer of the recorded call that read `what`.
+    pub(super) fn call(&self, what: &str) -> &[u8] {
+        &self
+            .calls
+            .iter()
+            .find(|call| call.what == what)
+            .unwrap_or_else(|| panic!("the recording holds no call reading {what}"))
+            .result
+    }
+
+    /// The recorded word of `address` at `slot`.
+    pub(super) fn word(&self, address: Address, slot: U256) -> Option<B256> {
+        self.storage
+            .iter()
+            .find(|word| word.address == address && word.slot == slot)
+            .map(|word| word.value)
+    }
+
+    /// The node's answer to the JSON-RPC request `call`, where the recording holds it.
+    fn answer(&self, call: &Value) -> Option<Value> {
+        let params = &call["params"];
+        let address = |param: &Value| param.as_str()?.parse::<Address>().ok();
+        match call["method"].as_str()? {
+            "eth_chainId" => Some(json!(format!("{:#x}", self.chain_id))),
+            "eth_blockNumber" => Some(json!(format!("{:#x}", self.block))),
+            "eth_getStorageAt" => {
+                let slot: U256 = params[1].as_str()?.parse().ok()?;
+                self.word(address(&params[0])?, slot)
+                    .map(|value| json!(hex(value.as_slice())))
+            }
+            "eth_getCode" => {
+                let at = address(&params[0])?;
+                let code = self
+                    .code
+                    .iter()
+                    .find(|code| code.address == at)
+                    .map(|code| code.code.to_vec())
+                    .unwrap_or_default();
+                Some(json!(hex(&code)))
+            }
+            "eth_call" => {
+                let to = address(&params[0]["to"])?;
+                let data = alloy::hex::decode(input(&params[0])).ok()?;
+                self.calls
+                    .iter()
+                    .find(|call| call.to == to && call.input[..] == data[..])
+                    .map(|call| json!(hex(&call.result)))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A node answering what a [`Recording`] holds, and nothing else: a request it holds no answer
+/// for is counted in `unrecorded` and answered with an error.
+pub(super) struct RecordedNode {
+    pub server: MockHttpServer,
+    pub unrecorded: Arc<AtomicUsize>,
+}
+
+impl RecordedNode {
+    pub(super) async fn spawn(recording: Recording) -> Self {
+        let unrecorded = Arc::new(AtomicUsize::new(0));
+        let missed = Arc::clone(&unrecorded);
+        let recording = Arc::new(recording);
+        let server = spawn_http_server(move |request| {
+            let body: Value = serde_json::from_str(&request.body).ok()?;
+            let answer = |call: &Value| -> Value {
+                let id = call["id"].clone();
+                match recording.answer(call) {
+                    Some(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                    None => {
+                        missed.fetch_add(1, Ordering::SeqCst);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32000, "message": "not in the recording"},
+                        })
+                    }
+                }
+            };
+            let reply = match &body {
+                Value::Array(calls) => Value::Array(calls.iter().map(answer).collect()),
+                call => answer(call),
+            };
+            Some(MockResponse { status: "200 OK", body: reply.to_string(), delay: Duration::ZERO })
+        })
+        .await;
+        Self { server, unrecorded }
+    }
 }
 
 impl FakeNode {

@@ -8,6 +8,21 @@
 //! walk, and compare each quote on a dense grid with the pool's own `previewSwap` at that size: the
 //! rule never quotes more than the pool pays, and each control, the rule with one of its steps left
 //! out or a word it reads forced, goes over where that step is what keeps the state safe.
+//!
+//! What these tests do not reach: the sampler, the ladder's rule and the settling of answers run
+//! here on `MaxOfTwoPool` alone, a fake written beside them, never on a deployed pool or hook nor
+//! on state recorded from one. No pool this feed serves, one over an `EverlongHook` of a listed
+//! class, is deployed on Ethereum, Base or BNB Chain (see the flamm module's "What this integration
+//! depends on"), and the one pool the deployed factory holds is priced by the Efficient PropAMM
+//! front: its `previewSwap` refuses in any block without its maker's update, and its answers are
+//! not an Everlong hook's. What a chain does answer is recorded and replayed: discovery's reads of
+//! the deployed factories and of that pool, at a named block (`testdata/recorded_*.json`; the
+//! feed's `discovery_on_the_deployed_factories_serves_no_pool` and the reader's
+//! `the_deployed_pools_answers_decode_as_the_reader_reads_them`). The four held-repay guard
+//! vectors measured on a fork of BSC (`testdata/held_repay_guard_vectors.json`) name no pool,
+//! factory or block, so they cannot be read again. Once a served pool exists, record its
+//! `previewSwap`, `pairRequest`, `quotePair`, `levState` and `params()` answers at its creation and
+//! at a busy later block, and replay these walks and the settling rule on them.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
