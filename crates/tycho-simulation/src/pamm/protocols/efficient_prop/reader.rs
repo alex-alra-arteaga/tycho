@@ -1761,7 +1761,9 @@ impl DoorsReader {
     /// whose `prevRandao` sets the precompile's sub-second ([`SubSecond::Precompile`]). A head at
     /// which the precompile read other milliseconds than its header names serves nothing
     /// ([`PollOutcome::ClockUnknown`]). A precompile that answers nothing, or a time outside the
-    /// head's second, fails the poll with `FeedError::Connection`.
+    /// head's second, fails the poll with `FeedError::Connection`. The sample holds for a next
+    /// block made 450 ms after the head: a later one (a validator that missed its turn) is read by
+    /// the front at a later millisecond.
     async fn read_next_block(
         &self,
         next_block: &NextBlockReader,
