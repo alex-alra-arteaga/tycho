@@ -1283,12 +1283,13 @@ pub(super) enum HashPins {
 /// What BNB Chain's millisecond precompile at `0x70` answers a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FakePrecompile {
-    /// Nothing, as before the upgrade that gave BNB Chain the precompile.
+    /// Nothing, as a node that does not run the precompile answers.
     Silent,
-    /// The milliseconds of the call's block, as BNB Chain's nodes answer (read from a public
+    /// The milliseconds of the call's block, as a BNB Chain node answers (read from a public
     /// node on 8 Dec 2026): at the node's block those its header names ([`FakeNode::head_ms`]),
-    /// and under a block override the override's second and the sub-second its `prevRandao`
-    /// holds in its low eight bytes, zero where it holds none.
+    /// and under a block override the override's second plus its `prevRandao`, which the node
+    /// takes as the millisecond remainder and refuses at 1000 or more (error -32602); zero where
+    /// the override holds none.
     BlockMs,
     /// As [`Self::BlockMs`], but under a block override the override's second alone, as a node
     /// that ignores `prevRandao`.
@@ -1372,17 +1373,23 @@ impl FakeNode {
 
     /// A node of BNB Chain: as [`Self::ethereum`], its latest block [`ETHEREUM_BLOCK`] made at
     /// [`ETHEREUM_NEXT_TIME`] and [`BNB_HEAD_SUB_MS`] (named in its header), a block every
-    /// 450 ms, and the front in clock mode 3 with the millisecond precompile answering nothing,
-    /// as before the upgrade that gave BNB Chain one, so it reads each block's second. A test of
-    /// the chain as it stands sets [`FakePrecompile::BlockMs`].
+    /// 450 ms, and the front in clock mode 3 with the millisecond precompile answering each
+    /// block's milliseconds ([`FakePrecompile::BlockMs`]).
     pub(super) fn bnb(listings: Vec<FakeListing>) -> Self {
         Self {
             timestamp: ETHEREUM_NEXT_TIME,
             chain_id: Chain::Bsc.id(),
             clock: FakeClock { mode: 3, ..FakeClock::ethereum() },
             head_ms: Some(ETHEREUM_NEXT_TIME * 1000 + BNB_HEAD_SUB_MS),
+            precompile: FakePrecompile::BlockMs,
             ..Self::ethereum(listings)
         }
+    }
+
+    /// A node of BNB Chain as [`Self::bnb`], with the front in clock mode 0, which reads each
+    /// block's second whatever the precompile answers.
+    pub(super) fn bnb_second(listings: Vec<FakeListing>) -> Self {
+        Self { clock: FakeClock::ethereum(), ..Self::bnb(listings) }
     }
 
     /// The front's clock at each block the chain makes in a book's life: from the later of
@@ -1737,13 +1744,23 @@ impl FakeNode {
                 let hex = block[name].as_str().unwrap();
                 u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap()
             };
-            randao = block
+            let remainder = block
                 .get("prevRandao")
                 .and_then(|word| word.as_str())
-                .map(|word| {
-                    let word = word.parse::<B256>().unwrap();
-                    u64::from_be_bytes(<[u8; 8]>::try_from(&word[24..]).unwrap())
+                .map(|word| U256::from_be_bytes(word.parse::<B256>().unwrap().0));
+            if remainder.is_some_and(|remainder| remainder >= U256::from(1000)) {
+                return serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": {
+                        "code": -32602,
+                        "message": "block override \"prevRandao\" on BSC carries the millisecond \
+                                    remainder of the block timestamp (BEP-520/BEP-706) and must \
+                                    be less than 1000",
+                    },
                 });
+            }
+            randao = remainder.map(|remainder| remainder.to::<u64>());
             assert!(bnb || randao.is_none(), "a prevRandao set off BNB Chain");
             if self
                 .refused_blocks
@@ -1786,7 +1803,9 @@ impl FakeNode {
         if bnb && moved {
             at.2 = match self.precompile {
                 FakePrecompile::NoRandao => None,
-                _ => randao,
+                FakePrecompile::Silent | FakePrecompile::BlockMs | FakePrecompile::Fixed(_) => {
+                    randao
+                }
             };
         }
         let input = request["params"][0]["input"]

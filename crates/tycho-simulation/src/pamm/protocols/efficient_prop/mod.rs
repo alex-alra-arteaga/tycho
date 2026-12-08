@@ -673,22 +673,27 @@
 //! A front there runs mode 0, the block's second, or mode 3, the millisecond precompile `0x70`,
 //! as the deployed front does. The precompile answers on mainnet: at block 138,192,547 (8 Dec
 //! 2026) it answered the header's `milliTimestamp`, though `0x70` holds no code. So a front in
-//! mode 3 reads each block's own milliseconds; where the precompile answers nothing, as before
-//! the upgrade that gave the chain one, it reads the start of the block's second, as mode 0 does.
-//! Each poll asks the precompile at the head as the front does, with `timestampMs()`. Under an
-//! `eth_call`'s block override a BNB Chain node answers the override's second and the sub-second
-//! the override's `prevRandao` holds in its low eight bytes, zero where it holds none, and
-//! ignores a state override of `0x70`'s code (read from a public node at that block). So each
-//! call under an override sets `prevRandao` to the sub-second of the block it samples, and reads
-//! the precompile before the doors: a node answering there another time than the one set fails
-//! the poll. A head at which the precompile reads other milliseconds than its header names serves
-//! nothing (outcome `clock_unknown` of `efficient_prop_polls_total`), and a precompile answer that
-//! is neither nothing nor a time in the head's second fails the poll. A front on any other clock
-//! ends the feed.
+//! mode 3 reads each block's own milliseconds. Each poll asks the precompile at the head as the
+//! front does, with `timestampMs()`. As a public node answered at block 138,205,385 (8 Dec 2026),
+//! under an `eth_call`'s block override a BNB Chain node takes the override's `prevRandao` as the
+//! block's millisecond remainder (BEP-520, BEP-706), refuses one of 1000 or more (error -32602,
+//! `block override "prevRandao" on BSC carries the millisecond remainder of the block timestamp
+//! (BEP-520/BEP-706) and must be less than 1000`), and answers the override's second plus that
+//! remainder, zero where the override sets none. It ignores a state override of `0x70`'s code
+//! (read from a public node at block 138,192,547). So each call under an override sets
+//! `prevRandao` to the sub-second of the block it samples, and reads the precompile before the
+//! doors: a node answering there another time than the one set fails the poll. A head at which
+//! the precompile reads other milliseconds than its header names serves nothing (outcome
+//! `clock_unknown` of `efficient_prop_polls_total`), and a precompile answer that is not a time
+//! in the head's second, nothing included, fails the poll. A front on any other clock ends the
+//! feed.
 //!
 //! A map names its block (`blockNumber`) and no slot, and only a map for the block after the
-//! node's latest is used. That block lands 450 ms after the head. Where the front reads the
-//! precompile, the doors are asked at the next block at the head's milliseconds and 450 ms, and
+//! node's latest is used. The sample holds for a next block made 450 ms after the head; a later
+//! one (a validator that missed its turn) is read by the front at a later millisecond than the
+//! one sampled, and a route priced from the book may revert on its minimum there. Where the front
+//! reads the precompile, the doors are asked at the next block at the head's milliseconds and
+//! 450 ms, and
 //! at the block after at 900 ms for the listings that carry: the front reads those very
 //! milliseconds there. Where it reads the block's second, the next block falls in the head's
 //! second or the one after, so the doors are asked at the next block under each of those seconds,

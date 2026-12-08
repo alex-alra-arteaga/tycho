@@ -1,6 +1,9 @@
 use std::{any::Any, collections::HashMap, num::NonZeroU64, sync::Arc, time::Instant};
 
-use alloy::primitives::{address, Address, B256, U256};
+use alloy::{
+    primitives::{address, Address, B256, U256},
+    rpc::types::state::StateOverride,
+};
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use tycho_common::{
@@ -537,14 +540,18 @@ pub struct PricedBlock {
     pub number: u64,
     /// The block's time, Unix seconds, as the block override set it.
     pub timestamp: u64,
+    /// The hash of the node's latest block at the read, the block the doors were asked after
+    /// (the one before `number`), where the node named it; `None` where it did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_hash: Option<B256>,
     /// On BNB Chain, where the front's clock reads the millisecond precompile, the block
-    /// override's `prevRandao`, whose low eight bytes set the sub-second the precompile answers;
-    /// `None` elsewhere.
+    /// override's `prevRandao`, which the node takes as the block's millisecond remainder (below
+    /// 1000) and the precompile answers as its sub-second; `None` elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev_randao: Option<B256>,
-    /// The state override the doors were asked under, as `eth_call` takes it: per account its
-    /// `stateDiff`, and a `balance` and `nonce` where the builder's state map named them.
-    pub state_override: serde_json::Value,
+    /// The state override the doors were asked under: per account its `stateDiff`, and a
+    /// `balance` and `nonce` where the builder's state map named them.
+    pub state_override: StateOverride,
 }
 
 /// One listing door as the door quoted it at one block: its pair, and each side's quotes at the

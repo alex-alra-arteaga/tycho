@@ -4956,7 +4956,7 @@ mod tests {
                     spawn_shared_state_server, spawn_state_server, state_map, state_map_of,
                     with_account, FakeAging, HashPins, RecordedEthereumPoll, RecordedListing,
                     RecordedSide, ETHEREUM_BLOCK, ETHEREUM_NEXT_TIME, ETHEREUM_SLOT, FENCE_NONE,
-                    IMPLEMENTATION, QUOTE_BASE, VECTOR_WORDS,
+                    HEAD_HASH, IMPLEMENTATION, QUOTE_BASE, VECTOR_WORDS,
                 },
             },
             protocol::models::ProtocolComponent,
@@ -5059,14 +5059,16 @@ mod tests {
                 .unwrap();
             assert_eq!((priced.number, priced.timestamp), (ETHEREUM_BLOCK + 1, ETHEREUM_NEXT_TIME));
             assert_eq!(priced.prev_randao, None);
-            let cell = desk_cell(listing.desk).to_string();
             assert!(
-                priced.state_override[&cell]["stateDiff"]
-                    .as_object()
+                priced
+                    .state_override
+                    .get(&desk_cell(listing.desk))
+                    .and_then(|account| account.state_diff.as_ref())
                     .is_some_and(|diff| !diff.is_empty()),
-                "{}",
+                "{:?}",
                 priced.state_override
             );
+            assert_eq!(priced.head_hash, Some(HEAD_HASH));
         }
 
         /// What the door quotes in block `number` for each sample of `side`, with the maker's
@@ -9718,11 +9720,12 @@ mod tests {
                 map
             }
 
-            /// The next block lands 450 ms after the latest, in its second or the one after: each
-            /// side is sampled at both and quotes the least, valid for the next block, until that
-            /// block's 450 ms less the 100 ms landing allowance, or where the listing and the
-            /// word carry, the block after's too. Sent direct, BNB Chain's default: the fallback
-            /// router's figures are Ethereum's.
+            /// On a front reading the block's second (clock mode 0), the next block lands 450 ms
+            /// after the latest, in its second or the one after: each side is sampled at both
+            /// and quotes the least, valid for the next block, until that block's 450 ms less
+            /// the 100 ms landing allowance, or where the listing and the word carry, the block
+            /// after's too. Sent direct, BNB Chain's default: the fallback router's figures are
+            /// Ethereum's.
             #[rstest]
             #[case::the_next_block(false, HEAD_MS + 450 + 1 - 100)]
             #[case::through_the_block_after(true, HEAD_MS + 900 + 1 - 100)]
@@ -9739,7 +9742,7 @@ mod tests {
                 };
 
                 let books = bnb_fetch(
-                    FakeNode::bnb(vec![listing.clone()]),
+                    FakeNode::bnb_second(vec![listing.clone()]),
                     vec![bnb_map(&[(1, carries)])],
                     NOW_MS,
                 )
@@ -9971,8 +9974,9 @@ mod tests {
                 }
             }
 
-            /// The block after the next lands 900 ms after the head, in the head's second or the
-            /// one after, and a carrying side is asked there at both. Were a carried word to fill
+            /// On a front reading the block's second, the block after the next lands 900 ms after
+            /// the head, in the head's second or the one after, and a carrying side is asked there
+            /// at both. Were a carried word to fill
             /// only within the head's second (a rule the fake front adds here; the deployed one
             /// counts a carry in blocks alone), the carry would end at the next block.
             #[rstest]
@@ -9990,7 +9994,7 @@ mod tests {
                     FakeListing { carry: true, carried_until_ms, ..FakeListing::ethereum(1) };
 
                 let books = bnb_fetch(
-                    FakeNode::bnb(vec![listing.clone()]),
+                    FakeNode::bnb_second(vec![listing.clone()]),
                     vec![bnb_map(&[(1, true)])],
                     NOW_MS,
                 )
@@ -10059,12 +10063,10 @@ mod tests {
                 );
             }
 
-            /// A front in clock mode 3 is served whether BNB Chain's millisecond precompile
-            /// answers the block's milliseconds, as it does on mainnet, or nothing, as before the
-            /// upgrade that gave the chain one; a front in mode 0 whatever it answers. A front on
-            /// any other clock ends the feed.
+            /// A front in clock mode 3 is served where BNB Chain's millisecond precompile answers
+            /// the block's milliseconds, as it does on mainnet; a front in mode 0 whatever it
+            /// answers. A front on any other clock ends the feed.
             #[rstest]
-            #[case::mode_3_precompile_silent(3, FakePrecompile::Silent, true)]
             #[case::mode_3_precompile_answers(3, FakePrecompile::BlockMs, true)]
             #[case::mode_0_precompile_answers(0, FakePrecompile::BlockMs, true)]
             #[case::mode_2(2, FakePrecompile::Silent, false)]
@@ -10147,26 +10149,34 @@ mod tests {
             }
 
             /// A head at which the precompile reads other milliseconds than its header names
-            /// leaves the next block's clock unknown: nothing is served, and the feed runs on.
-            #[tokio::test]
-            async fn a_bnb_head_whose_precompile_and_header_disagree_serves_nothing() {
-                let listing = FakeListing::ethereum(1);
-                let mut node = FakeNode::bnb(vec![listing]);
-                node.precompile = FakePrecompile::Fixed(HEAD_MS - 100);
+            /// leaves the next block's clock unknown: nothing is served, the poll is counted as
+            /// `clock_unknown`, and the feed runs on.
+            #[test]
+            fn a_bnb_head_whose_precompile_and_header_disagree_serves_nothing() {
+                use crate::pamm::protocols::efficient_prop::telemetry::POLLS;
 
-                let books = bnb_fetch(node, vec![bnb_map(&[(1, false)])], NOW_MS)
-                    .await
-                    .unwrap();
+                let counter = counted(async {
+                    let listing = FakeListing::ethereum(1);
+                    let mut node = FakeNode::bnb(vec![listing]);
+                    node.precompile = FakePrecompile::Fixed(HEAD_MS - 100);
 
-                assert!(books.is_empty());
+                    let books = bnb_fetch(node, vec![bnb_map(&[(1, false)])], NOW_MS)
+                        .await
+                        .unwrap();
+
+                    assert!(books.is_empty());
+                });
+
+                assert_eq!(counter(POLLS, Some(("outcome", "clock_unknown"))), 1);
             }
 
             /// A node whose precompile, under a block override, answers another time than the
-            /// read set (one that ignores `prevRandao`), or one whose precompile answers neither
-            /// nothing nor a time in the head's second, fails the poll: the doors' answers would
-            /// be read at a time the front does not read in the block. The feed is not ended.
+            /// read set (one that ignores `prevRandao`), or whose precompile answers nothing or
+            /// a time outside the head's second, fails the poll: the doors' answers would be read
+            /// at a time the front does not read in the block. The feed is not ended.
             #[rstest]
             #[case::prev_randao_ignored(FakePrecompile::NoRandao)]
+            #[case::nothing(FakePrecompile::Silent)]
             #[case::another_second(FakePrecompile::Fixed(HEAD_MS + 1_000))]
             #[tokio::test]
             async fn a_bnb_precompile_answering_another_time_fails_the_poll(
@@ -10488,7 +10498,7 @@ mod tests {
         /// the proxy runs and its code's hash, the front's `CELL_CODEHASH`, desk 1's contract where
         /// the preset places it, and a clock in mode 3, with the millisecond precompile answering
         /// the latest block's milliseconds, and under a block override the sub-second its
-        /// `prevRandao` holds, which the feed's reads rely on. Where the listing-door factory has
+        /// `prevRandao` sets, which the feed's reads rely on. Where the listing-door factory has
         /// code, its `FRONT` must be the front. A poll needs a state URL serving chain 56, which
         /// none does yet, so this reads the values directly. Set `EFFICIENT_PROP_BNB_RPC` to a BNB
         /// Chain node.
@@ -10585,7 +10595,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(U256::from_be_slice(&at_head), U256::from(head_ms));
-            // The next block's second, and a sub-second in `prevRandao`'s low eight bytes.
+            // The next block's second, and a sub-second as the whole `prevRandao` word.
             let (time, sub) = (head_ms / 1000 + 1, 450u64);
             let block = serde_json::json!({
                 "number": format!("{:#x}", head + 1),
