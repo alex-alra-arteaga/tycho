@@ -56,6 +56,44 @@
 //! the input a pool clips a quote to, so no quoted input is clipped. That direct path is the only
 //! one: a pool answers no `IPropAMM.quote`, which Tycho's `PropAMMFallbackRouter` reads as nothing
 //! to fill, so this feed has no fallback-router option.
+//!
+//! # What this integration depends on
+//!
+//! The contracts, from the builds deployed on Ethereum (commit
+//! `dfbabab1595a913dd3da494687b169a9c80a4d1c`, deployed from block 26,480,537), Base (commit
+//! `66d39ea2373a470e48033c2594e4937c97b57275`) and BNB Chain (commit
+//! `a13be7684dfb00b8a0ba10aef961b21ea6fb85bc`), each at one address on the three chains:
+//! - the factory a served pool comes from, `FLAMMFactory`,
+//!   `0x04D65671C15c0a230b05290c640E0292edd35C75`, whose `_pools` array is read from its slot 1;
+//! - the pools' implementation, `0x7F990fF9F22f07e63e495A81B26818523e6D5cf4`, behind each pool's
+//!   proxy (`previewSwap`, `pairRequest` and the views above), with its code at
+//!   `0x868f899Cf78291B26878ECa8d09a10b394846b5D`;
+//! - the lending router, `MMRouter`, `0xF944e5466601991A8A5DBe9Fb72Be3e9Fd9D8fCD` (`venueCount`,
+//!   `venue`, `venueActions`);
+//! - the swap hook that prices a served pool's hook pair, `EverlongHook`
+//!   (`src/hooks/everlong/EverlongHook.sol`, one source in the three builds): `params()`,
+//!   `quotePair` and `levState`, whose layouts the reader's constants cite and its tests hold to
+//!   that source (`reader::PARAMS_SPREAD`). Its runtime is the hook class
+//!   `0x9804395de191243414af1ea420d05dbac55a54c488ebf18ca55c19d3660deaf9` ([`hook_class`] of the
+//!   Ethereum build's compiled `EverlongHook`, build info `55fdd22fd803512d`), the class the gas
+//!   table measures there. A hook binds one pool for its life, so it has an address only once a
+//!   pool over it exists.
+//!
+//! No pool of the class this feed serves is deployed on any of the three chains, so no hook is
+//! named by address and no read of the reader or the sampler was compared with a deployed hook's
+//! answers. At Ethereum block 26,587,294 the factory holds one pool,
+//! `0xe777276E851807cA6F4eB234A4312708556Df19c`, whose hook is the Efficient PropAMM front
+//! `0x0000000000403aeB66691063CC2fD42E71d6AcD6`, which the factory lists as a front: it is never
+//! served, its pairs trading through the front's listing doors. At Base block 67,822,631 the factory
+//! holds none, and BNB Chain's deployment record lists none. The older Everlong pool on Base
+//! (pool `0xc0fdCB1799cCc2CEBaA1fe247157b0dF33D57572`, hook
+//! `0x65CBD227cBC61248ae77a5fC813A29C54C092134`, factory
+//! `0x1BfcE014774D0DD7e04bC595D46Fa09F7dCCF45f`) is another build: its hook's class is
+//! `0x4fb13d5a587e62257a729ecc7bc2d5dc7ddac50e812d073af1520fbebf0d2f4c`, listed nowhere, and its
+//! factory is not this one. The gas table's other two classes, `0x6d56a4c9…` (Ethereum and Base)
+//! and `0xcf746421…` (BNB Chain), were measured on forks and are not tied here to a source or an
+//! address. So the feed's tests run on fakes and on the sampler over a fake pool
+//! (`testdata/MaxOfTwoPool.sol`).
 use alloy::primitives::{address, Address};
 use tycho_common::models::Chain;
 

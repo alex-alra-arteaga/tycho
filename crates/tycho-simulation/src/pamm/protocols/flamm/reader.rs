@@ -132,7 +132,7 @@ sol! {
         external view returns (uint256 amountInUsed, uint256 amountOut, uint256 feeWad);
     function pairRequest(address tokenIn, address tokenOut, uint256 amountIn)
         external view returns (uint256[26] memory);
-    // the pool's hook
+    // the pool's hook: `EverlongHook.params()`, the static `Params` of 35 words (see `PARAMS_SPREAD`)
     function params() external view returns (uint256[35] memory);
     // the pool's lending router
     function venueCount(address pool) external view returns (uint256);
@@ -238,12 +238,29 @@ const POOLS_SLOT: u64 = 1;
 /// The code of an error answer that says the called code reverted.
 const REVERT_CODE: i64 = 3;
 /// The hook's `quotePair(PairRequest)` and `levState(PairRequest)`, which the sampler sends as raw
-/// data, a request being the 26 static words `pairRequest` answers with.
+/// data, a request being the 26 static words `pairRequest` answers with. `quotePair` answers a
+/// `PairFill` of 7 words, its fee rate at word 3 (`IPairHook.sol:93-101`), and at a zero input the
+/// hook's curve fee with nothing filled (`EverlongHook.sol:996-997`); `levState` a
+/// `LeverageLib.State` of 8 words, the lever-up's top bid (`bidWad`) at word 6
+/// (`LeverageLib.sol:109-118`). Sources as in [`PARAMS_SPREAD`]; the layouts are held to them in
+/// this module's tests (`the_hook_layouts_are_the_deployed_builds`).
 #[cfg(test)]
 pub(super) const QUOTE_PAIR_SELECTOR: [u8; 4] = [0x2f, 0x4d, 0xe4, 0x91];
 #[cfg(test)]
 pub(super) const LEV_STATE_SELECTOR: [u8; 4] = [0xd3, 0x8f, 0x9b, 0xd9];
-/// Words of `params()`: the row's spreads, caps and band.
+/// Words of `params()`: the row's spreads, caps and band. `EverlongHook.params()` answers
+/// `abi.encode` of its `Params` (`EverlongOpsLib.sol:143-147`): `aWad`, `spanUpWad`, `spanDnWad`,
+/// `anchorPriceN36` and `loanDecimals` (words 0-4), the `Tuning` row (5-19: `FeeParams`' eight,
+/// then seven), the `Bounds` (20-26) and the `Leverage` row (27-34: `spreadWad`, `spreadDnWad`,
+/// `upCapWad`, `dnCapWad`, `ceilingWad`, `bandWad`, `feedGate`, `upFloorWad`), 35 static words
+/// (`EverlongHook.sol:52-101`). The leverage row is fixed when the hook is built, a change being a
+/// new hook (`EverlongHook.sol:74-79`), so it is read once per hook. Source: the contracts at
+/// commit `dfbabab1595a913dd3da494687b169a9c80a4d1c`, the build deployed on Ethereum (build info
+/// `55fdd22fd803512d`), whose `src/hooks/everlong/EverlongHook.sol` the builds deployed on Base
+/// (`66d39ea2`) and BNB Chain (`a13be768`) hold unchanged; its runtime is the hook class
+/// `0x9804395d…` the gas table measures. No pool priced by such a hook is deployed on any of the
+/// three chains, so no hook address is named here and no answer of a deployed hook was compared
+/// (see the module's "What this integration depends on").
 const PARAMS_SPREAD: usize = 27;
 const PARAMS_SPREAD_DN: usize = 28;
 const PARAMS_UP_CAP: usize = 29;
@@ -2020,6 +2037,198 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    /// The structs the pool's hook answers with, transcribed field by field from the contracts at
+    /// commit `dfbabab1595a913dd3da494687b169a9c80a4d1c` (the build deployed on Ethereum; Base's
+    /// and BNB Chain's builds hold the same `EverlongHook.sol`): `EverlongHook.sol:52-101`
+    /// (`Tuning`, `Bounds`, `Leverage`, `Params`), `EverlongStrategy.sol:37-46` (`FeeParams`),
+    /// `LeverageLib.sol:109-118` (`State`) and `IPairHook.sol:27-60, 93-101` (`PairRequest`,
+    /// `PairFill`), with the two views the sampler calls on the hook.
+    mod everlong_hook {
+        alloy::sol! {
+            struct FeeParams {
+                uint64 midFeeWad; uint64 outFeeWad; uint64 gammaWad; uint64 sigmaRefWad;
+                uint64 volBetaWad; uint64 volMinWad; uint64 volMaxWad; uint64 dirSkewWad;
+            }
+            struct Tuning {
+                FeeParams fee; uint64 invSkewKappaWad; uint64 invSkewBandWad; uint64 emaHalfLife;
+                uint64 rvHalfLife; uint128 stepDivisorWad; uint64 inertiaWad; uint64 inertiaMaxWad;
+            }
+            struct Bounds {
+                uint64 minFeeWad; uint64 maxFeeWad; uint64 minEmaHalfLife; uint64 maxEmaHalfLife;
+                uint64 maxRvHalfLife; uint64 maxStepWad; uint128 minStepDivisorWad;
+            }
+            struct Leverage {
+                uint64 spreadWad; uint64 spreadDnWad; uint64 upCapWad; uint64 dnCapWad;
+                uint64 ceilingWad; uint64 bandWad; bool feedGate; uint64 upFloorWad;
+            }
+            struct Params {
+                uint128 aWad; uint128 spanUpWad; uint128 spanDnWad; uint256 anchorPriceN36;
+                uint8 loanDecimals; Tuning tuning; Bounds bounds; Leverage lev;
+            }
+            struct State {
+                uint256 cvWad; uint256 debtWad; uint256 crMarkWad; uint256 crFeedWad;
+                bool upActive; bool dnActive; uint256 bidWad; uint256 askWad;
+            }
+            struct PairRequest {
+                address sender; address tokenIn; address tokenOut; uint8 indexIn; uint8 indexOut;
+                uint16 mode; uint16 features; uint16 protocolFeeBp; uint64 feeFloorWad;
+                uint64 feeCapWad; uint64 bandWad; uint256 usdIn; uint256 usdOut; uint256 amountIn;
+                uint256 maxAmountOut; uint256 heldIn; uint256 suppliedIn; uint256 postedIn;
+                uint256 owedIn; uint256 heldOut; uint256 suppliedOut; uint256 postedOut;
+                uint256 owedOut; uint256 restHeldN18; uint256 restOwedN18; uint256 extension;
+            }
+            struct PairFill {
+                uint256 amountInUsed; uint256 grossOut; uint256 feeOut; uint256 feeWad;
+                uint256 spotAfterN36; uint256 xAfter; uint256 protocolFeeOut;
+            }
+            function quotePair(PairRequest calldata r) external view returns (PairFill memory);
+            function levState(PairRequest calldata r) external view returns (State memory st);
+        }
+    }
+
+    /// The words of a static value's ABI encoding.
+    fn words(encoded: &[u8]) -> Vec<U256> {
+        encoded
+            .chunks(32)
+            .map(U256::from_be_slice)
+            .collect()
+    }
+
+    /// The hook's answers as the reader and the sampler read them, held to the source of the
+    /// deployed builds: `params()` is 35 words with the leverage row's spreads, caps and band at
+    /// the words the reader takes; `quotePair` a 7-word fill with its fee rate at word 3, and
+    /// `levState` an 8-word state with the top bid at word 6, both on a 26-word request whose
+    /// amount, band, prices and legs sit where the sampler reads and zeroes them; and the two
+    /// selectors the sampler sends are those views'. Each field is set to its own word's index, so
+    /// a field out of place shows as a word out of order.
+    #[test]
+    fn the_hook_layouts_are_the_deployed_builds() {
+        use alloy::sol_types::SolValue;
+        use everlong_hook::*;
+
+        let params = Params {
+            aWad: 0,
+            spanUpWad: 1,
+            spanDnWad: 2,
+            anchorPriceN36: U256::from(3),
+            loanDecimals: 4,
+            tuning: Tuning {
+                fee: FeeParams {
+                    midFeeWad: 5,
+                    outFeeWad: 6,
+                    gammaWad: 7,
+                    sigmaRefWad: 8,
+                    volBetaWad: 9,
+                    volMinWad: 10,
+                    volMaxWad: 11,
+                    dirSkewWad: 12,
+                },
+                invSkewKappaWad: 13,
+                invSkewBandWad: 14,
+                emaHalfLife: 15,
+                rvHalfLife: 16,
+                stepDivisorWad: 17,
+                inertiaWad: 18,
+                inertiaMaxWad: 19,
+            },
+            bounds: Bounds {
+                minFeeWad: 20,
+                maxFeeWad: 21,
+                minEmaHalfLife: 22,
+                maxEmaHalfLife: 23,
+                maxRvHalfLife: 24,
+                maxStepWad: 25,
+                minStepDivisorWad: 26,
+            },
+            lev: Leverage {
+                spreadWad: 27,
+                spreadDnWad: 28,
+                upCapWad: 29,
+                dnCapWad: 30,
+                ceilingWad: 31,
+                bandWad: 32,
+                feedGate: true,
+                upFloorWad: 34,
+            },
+        };
+        let params = words(&params.abi_encode());
+        assert_eq!(params.len(), 35);
+        for (k, word) in params.iter().enumerate() {
+            // `feedGate`, a bool, encodes as one
+            let expected = if k == 33 { 1 } else { k };
+            assert_eq!(*word, U256::from(expected), "params() word {k}");
+        }
+        assert_eq!(
+            [PARAMS_SPREAD, PARAMS_SPREAD_DN, PARAMS_UP_CAP, PARAMS_DN_CAP, PARAMS_BAND],
+            [27, 28, 29, 30, 32]
+        );
+
+        let at = |k: u8| Address::with_last_byte(k);
+        let request = PairRequest {
+            sender: at(0),
+            tokenIn: at(1),
+            tokenOut: at(2),
+            indexIn: 3,
+            indexOut: 4,
+            mode: 5,
+            features: 6,
+            protocolFeeBp: 7,
+            feeFloorWad: 8,
+            feeCapWad: 9,
+            bandWad: 10,
+            usdIn: U256::from(11),
+            usdOut: U256::from(12),
+            amountIn: U256::from(13),
+            maxAmountOut: U256::from(14),
+            heldIn: U256::from(15),
+            suppliedIn: U256::from(16),
+            postedIn: U256::from(17),
+            owedIn: U256::from(18),
+            heldOut: U256::from(19),
+            suppliedOut: U256::from(20),
+            postedOut: U256::from(21),
+            owedOut: U256::from(22),
+            restHeldN18: U256::from(23),
+            restOwedN18: U256::from(24),
+            extension: U256::from(25),
+        };
+        let request = words(&request.abi_encode());
+        assert_eq!(request.len(), 26);
+        for (k, word) in request.iter().enumerate() {
+            assert_eq!(*word, U256::from(k), "PairRequest word {k}");
+        }
+
+        let fill = PairFill {
+            amountInUsed: U256::from(0),
+            grossOut: U256::from(1),
+            feeOut: U256::from(2),
+            feeWad: U256::from(3),
+            spotAfterN36: U256::from(4),
+            xAfter: U256::from(5),
+            protocolFeeOut: U256::from(6),
+        };
+        let fill = words(&fill.abi_encode());
+        assert_eq!(fill.len(), 7);
+        assert_eq!(fill[3], U256::from(3));
+
+        let state = State {
+            cvWad: U256::from(0),
+            debtWad: U256::from(1),
+            crMarkWad: U256::from(2),
+            crFeedWad: U256::from(3),
+            upActive: true,
+            dnActive: true,
+            bidWad: U256::from(6),
+            askWad: U256::from(7),
+        };
+        let state = words(&state.abi_encode());
+        assert_eq!(state.len(), 8);
+        assert_eq!(state[6], U256::from(6));
+
+        assert_eq!(quotePairCall::SELECTOR, QUOTE_PAIR_SELECTOR);
+        assert_eq!(levStateCall::SELECTOR, LEV_STATE_SELECTOR);
+    }
 
     /// An error's form decides its class, so no wording on either side of the line can move it.
     #[rstest]
