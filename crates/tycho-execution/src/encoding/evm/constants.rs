@@ -188,6 +188,14 @@ pub const EFFICIENT_PROP_PROTOCOL_SYSTEM: &str = "pamm:efficient_prop";
 
 /// Static attribute under which pAMM components carry the venue address a swap goes to.
 pub const PAMM_ADDRESS_ATTRIBUTE: &str = "pamm_address";
+/// Protocol system of ElFomoFi components.
+pub const ELFOMOFI_PROTOCOL_SYSTEM: &str = "pamm:elfomofi";
+/// ElFomoFi components executed through `ElfomofiFallbackRouter`.
+pub const ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:elfomofi";
+/// Protocol system of Hanji components.
+pub const HANJI_PROTOCOL_SYSTEM: &str = "pamm:hanji";
+/// Static attribute of a Hanji component holding the market's proxy orderbook.
+pub const HANJI_ORDERBOOK_ATTRIBUTE: &str = "orderbook";
 
 /// Metric components executed through `MetricFallbackRouter`.
 pub const METRIC_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:rfq:metric";

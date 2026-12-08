@@ -1,7 +1,7 @@
 require('dotenv').config();
 const {ethers} = require("hardhat");
 const hre = require("hardhat");
-const {verifyOnExplorer} = require("./utils");
+const {verifyOnExplorer, verifyOnSourcify} = require("./utils");
 
 // Constructor args for each executor live in the shared config.
 // See config/executor_deployments.json.
@@ -61,6 +61,8 @@ const deploy_protocols = {
         "lunarbase",
         "biconomy",
         "pamm:baibai",
+        "pamm:elfomofi",
+        "pamm:hanji",
         "pamm:kipseli",
         "rfq:metric",
         "rfq:native",
@@ -113,6 +115,7 @@ const deploy_protocols = {
         "fallback:rfq:metric",
         "fallback:rfq:native",
         "lunarbase",
+        "pamm:elfomofi",
         "pamm:kipseli",
         "subsidy",
     ],
@@ -134,6 +137,7 @@ const deploy_protocols = {
         "rfq:native",
         "fallback:rfq:metric",
         "fallback:rfq:native",
+        "pamm:elfomofi",
         "pamm:kipseli",
     ],
     "arc": [
@@ -184,7 +188,7 @@ async function main() {
         }
         const {contract: contractName, args} = deployment;
         const Executor = await ethers.getContractFactory(contractName);
-        // The Blockscout verification path needs the fully qualified name.
+        // The ETHERSCAN_API_NETWORKS verification path needs the fully qualified name.
         const {sourceName} = await hre.artifacts.readArtifact(contractName);
 
         // Get bytecode with constructor arguments
@@ -206,6 +210,7 @@ async function main() {
         // when verification has to be retried.
         const deployed =
             (await ethers.provider.getCode(computedAddress)) !== "0x";
+        let creationTxHash;
         if (deployed) {
             console.log(`${contractName} already deployed, skipping deployment`);
         } else {
@@ -222,6 +227,7 @@ async function main() {
                 gasLimit: gasEstimate.mul(120).div(100),
             });
             await tx.wait();
+            creationTxHash = tx.hash;
             console.log(`${contractName} deployed to: ${computedAddress}`);
         }
 
@@ -252,6 +258,16 @@ async function main() {
             console.log(`${contractName} verified successfully on blockchain explorer!`);
         } catch (error) {
             console.error(`Error during blockchain explorer verification:`, error);
+        }
+
+        try {
+            await verifyOnSourcify({
+                address: computedAddress,
+                contractFqn: `${sourceName}:${contractName}`,
+                creationTxHash,
+            });
+        } catch (error) {
+            console.error("Error during Sourcify verification:", error);
         }
     }
 }
