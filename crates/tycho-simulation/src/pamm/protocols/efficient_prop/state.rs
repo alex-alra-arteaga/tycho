@@ -1,6 +1,6 @@
-use std::{any::Any, collections::HashMap, num::NonZeroU64, time::Instant};
+use std::{any::Any, collections::HashMap, num::NonZeroU64, sync::Arc, time::Instant};
 
-use alloy::primitives::{address, Address, U256};
+use alloy::primitives::{address, Address, B256, U256};
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use tycho_common::{
@@ -525,6 +525,28 @@ mod until_ms {
     }
 }
 
+/// The block a book on a chain whose builders land makers' updates (Ethereum, BNB Chain) was
+/// priced for, and the overrides its doors were asked under there. A consumer that simulates a
+/// swap of the book meets the context its quotes were read in by running it in this block's
+/// context (its number and time, as a block override), on the state after the block before it,
+/// under this state override: on the mined head alone, without them, the door refuses (`NoWord`)
+/// or fills at another block's word.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PricedBlock {
+    /// The block's number: the one after the node's latest at the read.
+    pub number: u64,
+    /// The block's time, Unix seconds, as the block override set it.
+    pub timestamp: u64,
+    /// On BNB Chain, where the front's clock reads the millisecond precompile, the block
+    /// override's `prevRandao`, whose low eight bytes set the sub-second the precompile answers;
+    /// `None` elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_randao: Option<B256>,
+    /// The state override the doors were asked under, as `eth_call` takes it: per account its
+    /// `stateDiff`, and a `balance` and `nonce` where the builder's state map named them.
+    pub state_override: serde_json::Value,
+}
+
 /// One listing door as the door quoted it at one block: its pair, and each side's quotes at the
 /// sizes sampled.
 ///
@@ -582,6 +604,12 @@ pub struct EfficientPropState {
     /// The same for the ask.
     #[serde(default = "lapsed", with = "until_ms")]
     pub(super) ask_until: Option<Deadline>,
+    /// On a chain whose builders land makers' updates, the block the state was priced for and
+    /// the overrides its doors were asked under there ([`PricedBlock`]), shared by every state of
+    /// one read. Absent from the serialized state elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[debug(skip)]
+    pub(super) priced_block: Option<Arc<PricedBlock>>,
 }
 
 impl EfficientPropState {
@@ -612,7 +640,21 @@ impl EfficientPropState {
             through_fallback: false,
             bid_until: None,
             ask_until: None,
+            priced_block: None,
         }
+    }
+
+    /// This state, priced for the block `priced_block` names under its overrides.
+    pub(super) fn with_priced_block(mut self, priced_block: Option<Arc<PricedBlock>>) -> Self {
+        self.priced_block = priced_block;
+        self
+    }
+
+    /// The block the state was priced for and the overrides its doors were asked under, on a
+    /// chain whose builders land makers' updates; `None` on Base, whose doors are read at the
+    /// node's latest block as it stands.
+    pub fn priced_block(&self) -> Option<&PricedBlock> {
+        self.priced_block.as_deref()
     }
 
     /// This state, charging a custody fill that pays in a token its pool holds none of

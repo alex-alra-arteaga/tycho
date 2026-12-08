@@ -628,7 +628,10 @@ fn add_pamm_feeds(
                 // The doors are called directly rather than through `PropAMMFallbackRouter`, the
                 // feed's default on Ethereum: the router needs `user_data` naming a fallback pool
                 // for the pair, which the test has none to name, and a fill on that pool would
-                // measure the pool rather than the door's quote.
+                // measure the pool rather than the door's quote. On Ethereum each book is priced
+                // for the block after the node's latest under the builder's state map, and its
+                // swaps run there: on the state after the block the feed read, in the priced
+                // block's context, under the map's state override (`priced_block` in main.rs).
                 let mut builder = EfficientPropFeedBuilder::new(
                     book_config.clone(),
                     rpc_url.to_string(),

@@ -1188,7 +1188,8 @@ impl EfficientPropBookAssembler {
         // A listing with a credit mode is sent direct: the router's quote of its door would run
         // its route once more, which the gas named for it does not count.
         .with_fallback_router(self.through_fallback && credit.is_none())
-        .with_deadlines(bid_until, ask_until);
+        .with_deadlines(bid_until, ask_until)
+        .with_priced_block(read.priced.clone());
         if !state.has_gas() {
             debug!(
                 listing = door.listing,
@@ -1616,6 +1617,8 @@ mod tests {
         let books = books(node).await;
 
         assert_holds(&listing, state_of(&books, 1), &life);
+        // Base's doors are read at the node's latest block as it stands: no block to name.
+        assert_eq!(state_of(&books, 1).priced_block(), None);
     }
 
     /// Without the node's overrides, a side whose levels drift is left out and one whose levels do
@@ -5040,6 +5043,30 @@ mod tests {
             fetch_with(FakeNode::ethereum(listings), maps, NOW_MS)
                 .await
                 .unwrap()
+        }
+
+        /// Each state names the context its quotes were read in, which a consumer simulating a
+        /// swap of it runs it in: the next block at its slot's time, under the state override the
+        /// doors were asked under, which writes the listing's quote slot of its desk contract.
+        #[tokio::test]
+        async fn an_ethereum_state_names_the_block_and_overrides_it_was_priced_in() {
+            let listing = FakeListing::ethereum(1);
+
+            let books = ethereum_books(vec![listing.clone()], vec![next_map(&[(1, false)])]).await;
+
+            let priced = state_for(&books, &listing)
+                .priced_block()
+                .unwrap();
+            assert_eq!((priced.number, priced.timestamp), (ETHEREUM_BLOCK + 1, ETHEREUM_NEXT_TIME));
+            assert_eq!(priced.prev_randao, None);
+            let cell = desk_cell(listing.desk).to_string();
+            assert!(
+                priced.state_override[&cell]["stateDiff"]
+                    .as_object()
+                    .is_some_and(|diff| !diff.is_empty()),
+                "{}",
+                priced.state_override
+            );
         }
 
         /// What the door quotes in block `number` for each sample of `side`, with the maker's
@@ -10104,6 +10131,12 @@ mod tests {
                 assert_eq!(bid, at_least_ms);
                 // Not the start of either second, which a front reading the second is quoted at.
                 assert_ne!(bid, door_quotes(&listing, &bid, true, ETHEREUM_NEXT_TIME + 1));
+                // The context a consumer re-simulates a swap in: the next block at its own
+                // milliseconds, its sub-second in `prevRandao`.
+                let next_ms = HEAD_MS + 450;
+                let priced = state.priced_block().unwrap();
+                assert_eq!((priced.number, priced.timestamp), (ETHEREUM_BLOCK + 1, next_ms / 1000));
+                assert_eq!(priced.prev_randao, Some(B256::from(U256::from(next_ms % 1000))));
                 assert_eq!(
                     state
                         .side_until(SwapDirection::BaseToQuote)

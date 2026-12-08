@@ -231,6 +231,14 @@
 //! [`ASK_VALID_UNTIL_MS_ATTRIBUTE`], the Unix millisecond from which the state refuses that
 //! side, where the side has such an end.
 //!
+//! On Ethereum and BNB Chain each state also names the context its quotes were read in
+//! ([`EfficientPropState::priced_block`], a [`PricedBlock`]): the block's number and time as its
+//! block override set them, BNB Chain's `prevRandao` where the front reads the millisecond
+//! precompile, and the state override of the builder's state map the doors were asked under. A
+//! consumer that simulates a swap of the book (tycho-integration-test does) runs it there, on the
+//! state after the block before, to compare it with the quote: on the mined head alone the door
+//! refuses (`NoWord`) or fills at another block's word.
+//!
 //! # Fills between polls
 //!
 //! A fill walks the listing's depth, so after another taker's fill the door quotes a larger input
@@ -758,7 +766,7 @@ pub mod state;
 mod telemetry;
 
 pub use feed::{EfficientPropFeed, EfficientPropFeedBuilder};
-pub use state::{CreditGas, DirectionGas, EfficientPropState};
+pub use state::{CreditGas, DirectionGas, EfficientPropState, PricedBlock};
 
 /// Protocol system of the components sent direct to their doors, which tycho-execution keys the
 /// generic pAMM encoder on: every listing on Base and BNB Chain, a listing with a credit mode on

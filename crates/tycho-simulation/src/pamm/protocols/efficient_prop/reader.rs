@@ -66,7 +66,7 @@ use crate::{
             ladder::FillPath,
             overrides::{Cadence, NextBlock, NextBlockReader, Wanted, SLOT_SECS},
             slots::{HeadWords, ListingSlots, SLOT_RULE},
-            state::{CreditGas, FillReads, PairPlace},
+            state::{CreditGas, FillReads, PairPlace, PricedBlock},
             telemetry::{self, NotCovered, NotKept, PollOutcome},
         },
     },
@@ -384,6 +384,10 @@ pub(super) struct DoorsRead {
     /// the read timed its sides by them (BNB Chain): a wall clock reading earlier at the poll's
     /// end is behind the chain's.
     pub head_ms: Option<u64>,
+    /// On a chain whose builders land makers' updates, where doors were sampled, the block they
+    /// were sampled for and the overrides they were asked under: the next block at the first
+    /// time it was sampled at, as its block override set it, and the state map's override.
+    pub priced: Option<Arc<PricedBlock>>,
 }
 
 /// How long a read's books must hold: from the later of `from_ms` (Unix ms, the wall clock when
@@ -1678,6 +1682,7 @@ impl DoorsReader {
                 answered_at_block: true,
                 outcome: PollOutcome::Sampled,
                 head_ms: None,
+                priced: None,
             });
         }
         let block = BlockId::number(clock.number);
@@ -1707,6 +1712,7 @@ impl DoorsReader {
             answered_at_block: true,
             outcome: PollOutcome::Sampled,
             head_ms: None,
+            priced: None,
         })
     }
 
@@ -1791,6 +1797,7 @@ impl DoorsReader {
             answered_at_block: false,
             outcome: PollOutcome::NoStateMap,
             head_ms: None,
+            priced: None,
         };
         let Some(next) = maps.for_block_after_in(head.number, head.timestamp, next_block.cadence)
         else {
@@ -2015,6 +2022,17 @@ impl DoorsReader {
                 }
             }
         };
+        // The context the doors' samples were read in, for a consumer that simulates a swap of
+        // them: the next block at the first time it was sampled at, under the state map. A read
+        // reused was sampled under this very map (see [`SampledOn`]).
+        read.priced = moments.next.first().map(|at| {
+            Arc::new(PricedBlock {
+                number: at.number,
+                timestamp: at.time,
+                prev_randao: at.prev_randao(),
+                state_override: state.clone(),
+            })
+        });
         read.until_ms = read
             .doors
             .iter()

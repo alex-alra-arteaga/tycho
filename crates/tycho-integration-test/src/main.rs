@@ -36,8 +36,9 @@ use tycho_execution::encoding::evm::{
     utils::bytes_to_address, PRICE_LEVEL_STREAM_PREFIX,
 };
 use tycho_simulation::{
-    book::{decode_swap_directions, SWAP_DIRECTIONS_ATTRIBUTE},
+    book::{decode_swap_directions, Book, SWAP_DIRECTIONS_ATTRIBUTE},
     evm::protocol::cowamm::constants::PROTOCOL_SYSTEM as COWAMM_PROTOCOL_SYSTEM,
+    pamm::protocols::efficient_prop::{self, EfficientPropState, PricedBlock},
     price_level_stream::state::PriceLevelStreamState,
     protocol::models::ProtocolComponent,
     rfq::protocols::hashflow::state::{HashflowAllPairsState, HashflowState},
@@ -1108,6 +1109,13 @@ async fn process_update(
         .map_err(|e| miette!("Failed to acquire read lock on token prices: {e}"))?
         .clone();
 
+    // A book set priced for the block after the node's latest (Efficient PropAMM on Ethereum):
+    // its swaps run on the state after the block the feed read, in the priced block's context,
+    // under the state override its doors were asked under (see `priced_block`).
+    let priced = match &update.payload {
+        StreamUpdatePayload::Book { books, .. } => priced_block(books),
+        StreamUpdatePayload::Protocol(_) | StreamUpdatePayload::PriceLevelStream(_) => None,
+    };
     let block = match &update.payload {
         StreamUpdatePayload::Protocol(protocol_update) => {
             // Update state cache before block alignment check
@@ -1259,19 +1267,25 @@ async fn process_update(
             block
         }
         StreamUpdatePayload::Book { .. } => {
-            // Book updates: fetch latest block without alignment checks
+            // Book updates: fetch the latest block without alignment checks, or, for a book set
+            // priced for the block after the node's latest, the block the feed read, by its
+            // number, whatever the head is now.
+            let tag = match &priced {
+                Some(priced) => BlockNumberOrTag::Number(priced.number.saturating_sub(1)),
+                None => BlockNumberOrTag::Latest,
+            };
             match rpc_tools
                 .provider
-                .get_block_by_number(BlockNumberOrTag::Latest)
+                .get_block_by_number(tag)
                 .await
                 .into_diagnostic()
-                .wrap_err("Failed to fetch latest block")
+                .wrap_err_with(|| format!("Failed to fetch block {tag}"))
                 .ok()
                 .flatten()
             {
                 Some(b) => Arc::new(b),
                 None => {
-                    warn!("Failed to retrieve latest block, continuing to next message...");
+                    warn!("Failed to retrieve block {tag}, continuing to next message...");
                     return Ok(());
                 }
             }
@@ -1492,8 +1506,10 @@ async fn process_update(
     // of a protocol in `NEXT_BLOCK_PROTOCOLS`, or of a chain and protocol pair in
     // `NEXT_BLOCK_CHAIN_PROTOCOLS`, is priced for the block after it. A swap quoted on it
     // executes there at the earliest. So those swaps are simulated on the block's state in the
-    // next block's context. Every other swap, a pinned component's say, is simulated on the
-    // block's own state.
+    // next block's context. So are an Efficient PropAMM book's on Ethereum, priced for the block
+    // after the one fetched under the builder's state map: in that block's context at the time its
+    // read set, under the map's state override, as its doors were asked. Every other swap, a
+    // pinned component's say, is simulated on the block's own state.
     let (before_block, after_block): (HashMap<_, _>, HashMap<_, _>) = block_execution_info
         .clone()
         .into_iter()
@@ -1502,11 +1518,23 @@ async fn process_update(
         StreamUpdatePayload::Protocol(protocol_update) => !protocol_update.is_partial,
         StreamUpdatePayload::Book { .. } | StreamUpdatePayload::PriceLevelStream(_) => false,
     };
+    // A book set priced for the block after the one fetched (Efficient PropAMM on Ethereum) runs
+    // in that block's context, at the time its block override set, under the state override its
+    // doors were asked under (each swap's `account_overwrites`, see `simulation_overwrites`).
     let (next_block, after_block): (HashMap<_, _>, HashMap<_, _>) = after_block
         .into_iter()
         .partition(|(_, info)| {
-            full_block_update && executes_in_next_block(chain, &info.protocol_system)
+            (full_block_update && executes_in_next_block(chain, &info.protocol_system)) ||
+                (priced.is_some() && is_efficient_prop(&info.protocol_system))
         });
+    let next_block_secs = priced.as_ref().map_or_else(
+        || chain.block_time_secs(),
+        |priced| {
+            priced
+                .timestamp
+                .saturating_sub(block.header.timestamp)
+        },
+    );
     record_swaps_without_simulation_overrides(&before_block);
     // A batch that fails ends the update: the probes of the batches before it are judged, and
     // the others' checks are recorded as not run.
@@ -1532,7 +1560,7 @@ async fn process_update(
             next_block,
             &block,
             router_overwrites_data.clone(),
-            chain.block_time_secs(),
+            next_block_secs,
         )
         .await
         .map_err(|(e, _, _)| batch_failed(e, &results))?;
@@ -2383,14 +2411,52 @@ fn record_swaps_without_simulation_overrides(
     }
 }
 
+/// The block an Efficient PropAMM book set was priced for, where its feed prices the block after
+/// the node's latest under the builder's state map (Ethereum, BNB Chain): its swaps are simulated
+/// in that block's context, on the state after the block before it, under the state override its
+/// doors were asked under. All the books of one poll share it. `None` for any other book set, and
+/// for one read at the node's latest block as it stands (Base).
+fn priced_block(books: &HashMap<String, Book>) -> Option<PricedBlock> {
+    books.values().find_map(|book| {
+        book.state
+            .as_any()
+            .downcast_ref::<EfficientPropState>()?
+            .priced_block()
+            .cloned()
+    })
+}
+
+/// Whether `protocol_system` is the Efficient PropAMM listing doors', direct or through the
+/// fallback router.
+fn is_efficient_prop(protocol_system: &str) -> bool {
+    [efficient_prop::PROTOCOL_SYSTEM, efficient_prop::FALLBACK_PROTOCOL_SYSTEM]
+        .contains(&protocol_system)
+}
+
 /// The account overwrites a state's swaps are simulated with: for a price level stream state, the
-/// account state Titan priced its quote on. `None` for any other state, and for a price level
-/// stream state that carries no simulation overrides. Overrides that name a block other than
-/// `block_number`, the block the swaps are simulated at, are logged at debug level.
+/// account state Titan priced its quote on; for an Efficient PropAMM state priced for the block
+/// after `block_number`, the state override its doors were asked under there (see
+/// [`priced_block`]). `None` for any other state, for a price level stream state that carries no
+/// simulation overrides, and for an Efficient PropAMM state read at the node's latest block.
+/// Overrides that name a block other than `block_number` (or, for Efficient PropAMM, the one after
+/// it), the block the swaps are simulated at, are logged at debug level.
 fn simulation_overwrites(
     state: &dyn ProtocolSim,
     block_number: u64,
 ) -> Option<AddressHashMap<AccountOverride>> {
+    if let Some(state) = state
+        .as_any()
+        .downcast_ref::<EfficientPropState>()
+    {
+        let priced = state.priced_block()?;
+        if priced.number != block_number.saturating_add(1) {
+            debug!(
+                priced_block = priced.number,
+                block_number, "An Efficient PropAMM state names a block other than the next"
+            );
+        }
+        return priced_overwrites(priced);
+    }
     let overrides = state
         .as_any()
         .downcast_ref::<PriceLevelStreamState>()?
@@ -2404,6 +2470,21 @@ fn simulation_overwrites(
         debug!(overrides_block, block_number, "Simulation overrides name a different block");
     }
     Some(pamm_account_overwrites(overrides))
+}
+
+/// The state override an Efficient PropAMM book was priced under, as account overwrites. The feed
+/// built it as `eth_call` takes it, so one that does not read so is a bug: it is logged, and the
+/// book's swaps run without it, where the door refuses them.
+fn priced_overwrites(priced: &PricedBlock) -> Option<AddressHashMap<AccountOverride>> {
+    serde_json::from_value(priced.state_override.clone())
+        .inspect_err(|error| {
+            warn!(
+                %error,
+                priced_block = priced.number,
+                "An Efficient PropAMM state override does not read as account overwrites"
+            );
+        })
+        .ok()
 }
 
 /// Whether a pAMM swap's revert is a stale quote: a freshness-guard revert of a swap simulated
@@ -2584,6 +2665,46 @@ mod tests {
         #[case] expected: bool,
     ) {
         assert_eq!(executes_in_next_block(chain, protocol_system), expected);
+    }
+
+    /// An Efficient PropAMM book's state override reads as the account overwrites its swaps run
+    /// under: each account's slots and nonce, as its doors were asked under them.
+    #[test]
+    fn a_priced_blocks_state_override_reads_as_account_overwrites() {
+        use alloy::primitives::{address, B256};
+        use tycho_simulation::pamm::protocols::efficient_prop::PricedBlock;
+
+        use super::priced_overwrites;
+
+        let cell = address!("4f8dd270acE370dE2f6Ac5EBf3230cBE099a0753");
+        let (slot, word) = (B256::with_last_byte(7), B256::with_last_byte(9));
+        let priced = PricedBlock {
+            number: 101,
+            timestamp: 1_212,
+            prev_randao: None,
+            state_override: serde_json::json!({
+                cell.to_string(): { "stateDiff": { slot.to_string(): word.to_string() }, "nonce": "0x2" }
+            }),
+        };
+
+        let overwrites = priced_overwrites(&priced).unwrap();
+
+        assert_eq!(overwrites.len(), 1);
+        assert_eq!(overwrites[&cell].state_diff.as_ref().unwrap()[&slot], word);
+        assert_eq!(overwrites[&cell].nonce, Some(2));
+        assert_eq!(overwrites[&cell].balance, None);
+    }
+
+    /// Both of the Efficient PropAMM's systems run in their book's priced block, and no other.
+    #[rstest]
+    #[case::direct("pamm:efficient_prop", true)]
+    #[case::through_the_fallback_router("fallback:pamm:efficient_prop", true)]
+    #[case::the_pools("pamm:flamm", false)]
+    fn efficient_prop_systems_are_both_of_its_own(
+        #[case] protocol_system: &str,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(super::is_efficient_prop(protocol_system), expected);
     }
 
     /// The `uniswap_v4_hooks` entries of `NEXT_BLOCK_CHAIN_PROTOCOLS` hold only while their chain
