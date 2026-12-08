@@ -8,12 +8,12 @@ use crate::encoding::{
         constants::{
             BAIBAI_FALLBACK_PROTOCOL_SYSTEM, BAIBAI_PROTOCOL_SYSTEM,
             BEBOP_FALLBACK_PROTOCOL_SYSTEM, DEFAULT_EXECUTORS_JSON, EFFICIENT_PROP_PROTOCOL_SYSTEM,
-            FALLBACK_KEY, FALLBACK_PREFIX, FLAMM_PROTOCOL_SYSTEM,
-            HASHFLOW_FALLBACK_PROTOCOL_SYSTEM, LIQUORICE_FALLBACK_PROTOCOL_SYSTEM,
-            METRIC_FALLBACK_PROTOCOL_SYSTEM, NATIVE_FALLBACK_PROTOCOL_SYSTEM,
-            NATIVE_WRAPPER_PROTOCOL_SYSTEM, PRICE_LEVEL_STREAM_KEY, PRICE_LEVEL_STREAM_PREFIX,
-            PROTOCOL_SPECIFIC_CONFIG, SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS, SLIPSTREAMS_FORKS,
-            SUBSIDY_KEY, UNISWAP_V2_FORKS, UNISWAP_V3_FORKS,
+            FALLBACK_KEY, FALLBACK_PREFIX, HASHFLOW_FALLBACK_PROTOCOL_SYSTEM,
+            LIQUORICE_FALLBACK_PROTOCOL_SYSTEM, METRIC_FALLBACK_PROTOCOL_SYSTEM,
+            NATIVE_FALLBACK_PROTOCOL_SYSTEM, NATIVE_WRAPPER_PROTOCOL_SYSTEM,
+            PRICE_LEVEL_STREAM_KEY, PRICE_LEVEL_STREAM_PREFIX, PROTOCOL_SPECIFIC_CONFIG,
+            SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS, SLIPSTREAMS_FORKS, SUBSIDY_KEY,
+            UNISWAP_V2_FORKS, UNISWAP_V3_FORKS,
         },
         subsidy::SubsidyEncoder,
         swap_encoder::{
@@ -293,11 +293,8 @@ impl SwapEncoderRegistry {
                 Box::new(PropAMMSwapEncoder::new(executor_address, self.chain, config)?)
             }
             // The Biconomy venue on Base implements the same IPropAMM interface, indexed natively
-            // instead of through the price level stream. Efficient pools (`pamm:flamm`) take the
-            // same route: each pool finds the input the router sends it.
-            "biconomy" | FLAMM_PROTOCOL_SYSTEM => {
-                Box::new(PropAMMSwapEncoder::new(executor_address, self.chain, config)?)
-            }
+            // instead of through the price level stream.
+            "biconomy" => Box::new(PropAMMSwapEncoder::new(executor_address, self.chain, config)?),
             // Each Efficient PropAMM listing door is its own IPropAMM venue, named by the
             // component's `pamm_address`.
             EFFICIENT_PROP_PROTOCOL_SYSTEM => {
@@ -504,21 +501,6 @@ mod tests {
         );
     }
 
-    /// Base lists no executor for the Efficient pools yet: they are not served there, so Base's
-    /// default registry resolves no encoder for them. They return as a row at the address of
-    /// Base's PropAMMExecutor once they are.
-    #[test]
-    fn test_flamm_has_no_executor_on_base_yet() {
-        let registry = SwapEncoderRegistry::new_with_defaults(Chain::Base).unwrap();
-
-        assert!(
-            registry
-                .get_encoder(FLAMM_PROTOCOL_SYSTEM)
-                .is_none(),
-            "Base lists an executor for pamm:flamm"
-        );
-    }
-
     /// On Base the listing doors encode through the generic pAMM encoder against the
     /// PropAMMExecutor Base already runs for its native IPropAMM venue.
     #[test]
@@ -539,7 +521,7 @@ mod tests {
     /// registry, with no deployment of their own. The router test setup deploys one
     /// PropAMMExecutor, before any executor that depends on the chain, so on a Base fork it lands
     /// where it lands on Ethereum, and the test addresses give the listing doors that one: the
-    /// doors' Base tests encode against it. Neither file lists the Efficient pools on Base.
+    /// doors' Base tests encode against it.
     #[test]
     fn test_efficient_prop_is_listed_as_an_alias_of_the_base_propamm_executor() {
         let config = |name: &str| -> serde_json::Value {
@@ -573,8 +555,6 @@ mod tests {
         assert_eq!(door, &addresses["base"][base]);
         assert_eq!(&listed[EFFICIENT_PROP_PROTOCOL_SYSTEM], door);
         assert_eq!(tests["base"][EFFICIENT_PROP_PROTOCOL_SYSTEM], tests["ethereum"][&ethereum[0]]);
-        assert!(addresses["base"][FLAMM_PROTOCOL_SYSTEM].is_null());
-        assert!(listed[FLAMM_PROTOCOL_SYSTEM].is_null());
     }
 
     /// BNB Chain runs no PropAMMExecutor, and the generic pAMM encoder refuses the chain: its

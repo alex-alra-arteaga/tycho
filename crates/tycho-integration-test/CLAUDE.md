@@ -11,7 +11,7 @@ Env vars (can be set in `.claude/settings.local.json`):
 | Variable | Purpose |
 |---|---|
 | `TYCHO_URL` | WebSocket endpoint of the Tycho server (required) |
-| `RPC_URL` | Ethereum-compatible JSON-RPC endpoint for on-chain validation (required); with `--pamm baibai`, BaiBai's feed also polls it every second, with `--pamm efficient-prop` the listing doors' feed every 250 ms, and with `--pamm flamm` the Efficient pools feed at every block |
+| `RPC_URL` | Ethereum-compatible JSON-RPC endpoint for on-chain validation (required); with `--pamm baibai`, BaiBai's feed also polls it every second, with `--pamm efficient-prop` the listing doors' feed every 250 ms |
 | `TYCHO_API_KEY` | Auth key; defaults to `sampletoken`, which works against local dev instances |
 | `TYCHO_NO_TLS` | Set to `true` to talk plain HTTP/WS (same as `--no-tls`) |
 | `EFFICIENT_PROP_FRONT`, `EFFICIENT_PROP_FACTORY`, `EFFICIENT_PROP_IMPLEMENTATIONS` | The Efficient PropAMM front, its listing-door factory and the accepted front implementations; required with `--pamm efficient-prop` (see README.md) |
@@ -33,8 +33,8 @@ cargo run -p tycho-integration-test -- \
 ```
 
 Key optional flags: `--no-tls`, `--disable-onchain`, `--disable-rfq`, `--disable-pamm`,
-`--pamm metric,baibai,efficient-prop,flamm` (`baibai` on Base only, `efficient-prop` on Ethereum (refused on Base for now),
-`flamm` on Base, Ethereum and BSC), `--rfq-all-pairs`, `--disable-price-level-stream`, `--disable-execution`,
+`--pamm metric,baibai,efficient-prop` (`baibai` on Base only, `efficient-prop` on Ethereum (refused on Base for now)),
+`--rfq-all-pairs`, `--disable-price-level-stream`, `--disable-execution`,
 `--protocols uniswap_v2,curve`,
 `--protocol-tvl-thresholds lunarbase=10` (replaces `--tvl-threshold` for the named protocols;
 each one must be enabled),

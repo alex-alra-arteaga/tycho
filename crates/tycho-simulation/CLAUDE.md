@@ -240,32 +240,6 @@ for any protocol indexed by Tycho.
   recorded from local forks of Ethereum holding the deployed contracts, checked wei for wei).
   The line to `rfq/` is the counterparty: a maker who can decline a specific trade after pricing
   it makes an RFQ, a pool that fills any taker with fresh price data makes a pAMM
-  - **`pamm/protocols/flamm/`**: Efficient pools, read from the chain instead of a venue API.
-    `FlammFeed` polls the configured factories' pools over JSON-RPC and quotes each pool's hook
-    pair as a ladder of the pool's own `previewSwap` answers at one block, asked as Tycho's
-    router, by one `eth_call` per pool of a sampler the node runs by state override
-    (`assets/FlammSampler.sol`, never deployed, never reverts). It publishes one `flamm_pair`
-    book per pool with the pool as `pamm_address`, for the generic `PropAMMSwapEncoder` and
-    `PropAMMExecutor`. Nothing of the pools' pricing is ported; `mod.rs` and each file's module
-    docs hold the rules. What a change must keep:
-    - a pool is served only where its hook class and price feed are listed (`hook_classes`,
-      `price_feeds`, `price_feed_code_hashes`) or it is named (`pools`); a builder without lists
-      refuses to build, and a pool a front prices is never served
-    - `ladder::settle` turns a direction's answers into rungs by their route labels; a rung is
-      the pool's answer less the haircut; a swap leaves its own side empty until the next poll.
-      `guard.rs` keeps one piece of a ladder whose output a venue holding a minimum position
-      lends. Both rules have shared vectors in `testdata/`, pinned by hash
-    - gas is never over what a fill costs inside the pool's `swap()` net of its refund: the least
-      base of `gas_table.rs` (generated from measured fills, never edited) over the cells the
-      reads allow, the legs read on every walk among them; a pool is served only on the two
-      tokens its venues' kinds were measured on (`MEASURED_POOLS`)
-    - `reader.rs` classes a node's error as not run, skipped or missed, never as the pool's; a
-      pool that reverts a view is set aside with a growing backoff; books are reused only for
-      the same block hash
-    - the sampler's runtime and the fake pool's (`testdata/MaxOfTwoPool.sol`) come from
-      `assets/build_sampler.py` (solc 0.8.33, via IR, paris, no metadata; `--check` verifies the
-      committed bytes); `sampler_run.rs` runs the sampler's bytes on revm against the fake pool
-      and pins both runtimes' and sources' keccaks
 - **`price_level_stream/`**: Titan pAMM price level stream — `PriceLevelStreamBuilder` turns the
   Titan WebSocket's price level messages directly into `Update`s (no indexer feed
   round-trip); `PriceLevelStreamState` quotes by interpolating its quotes, records each swap's
