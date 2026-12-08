@@ -507,6 +507,8 @@ pub(super) struct Recording {
 /// A storage word of a recording.
 #[derive(Debug, Deserialize)]
 pub(super) struct RecordedWord {
+    /// What the word is, as the request that read it is named in [`RecordedNode::asked`].
+    pub what: String,
     pub address: Address,
     pub slot: U256,
     pub value: B256,
@@ -541,65 +543,95 @@ impl Recording {
 
     /// The recorded word of `address` at `slot`.
     pub(super) fn word(&self, address: Address, slot: U256) -> Option<B256> {
-        self.storage
-            .iter()
-            .find(|word| word.address == address && word.slot == slot)
+        self.recorded_word(address, slot)
             .map(|word| word.value)
     }
 
-    /// The node's answer to the JSON-RPC request `call`, where the recording holds it.
-    fn answer(&self, call: &Value) -> Option<Value> {
+    fn recorded_word(&self, address: Address, slot: U256) -> Option<&RecordedWord> {
+        self.storage
+            .iter()
+            .find(|word| word.address == address && word.slot == slot)
+    }
+
+    /// The node's answer to the JSON-RPC request `call`, where the recording holds it, and what
+    /// the request read where it names a recorded word, code or call.
+    fn answer(&self, call: &Value) -> Option<Answer> {
         let params = &call["params"];
         let address = |param: &Value| param.as_str()?.parse::<Address>().ok();
         match call["method"].as_str()? {
-            "eth_chainId" => Some(json!(format!("{:#x}", self.chain_id))),
-            "eth_blockNumber" => Some(json!(format!("{:#x}", self.block))),
+            "eth_chainId" => {
+                Some(Answer { what: None, result: json!(format!("{:#x}", self.chain_id)) })
+            }
+            "eth_blockNumber" => {
+                Some(Answer { what: None, result: json!(format!("{:#x}", self.block)) })
+            }
             "eth_getStorageAt" => {
                 let slot: U256 = params[1].as_str()?.parse().ok()?;
-                self.word(address(&params[0])?, slot)
-                    .map(|value| json!(hex(value.as_slice())))
+                let word = self.recorded_word(address(&params[0])?, slot)?;
+                Some(Answer {
+                    what: Some(word.what.clone()),
+                    result: json!(hex(word.value.as_slice())),
+                })
             }
             "eth_getCode" => {
                 let at = address(&params[0])?;
                 let code = self
                     .code
                     .iter()
-                    .find(|code| code.address == at)
-                    .map(|code| code.code.to_vec())
-                    .unwrap_or_default();
-                Some(json!(hex(&code)))
+                    .find(|code| code.address == at)?;
+                Some(Answer { what: Some(format!("code of {at}")), result: json!(hex(&code.code)) })
             }
             "eth_call" => {
                 let to = address(&params[0]["to"])?;
                 let data = alloy::hex::decode(input(&params[0])).ok()?;
-                self.calls
+                let call = self
+                    .calls
                     .iter()
-                    .find(|call| call.to == to && call.input[..] == data[..])
-                    .map(|call| json!(hex(&call.result)))
+                    .find(|call| call.to == to && call.input[..] == data[..])?;
+                Some(Answer { what: Some(call.what.clone()), result: json!(hex(&call.result)) })
             }
             _ => None,
         }
     }
 }
 
+/// A recorded node's answer to one request: its result, and what it read where the recording
+/// names it (every request but the chain's id and block number).
+struct Answer {
+    what: Option<String>,
+    result: Value,
+}
+
 /// A node answering what a [`Recording`] holds, and nothing else: a request it holds no answer
-/// for is counted in `unrecorded` and answered with an error.
+/// for (a storage word, code or call it does not record) is counted in `unrecorded` and answered
+/// with an error. Each request it answers is named in `asked`, in order.
 pub(super) struct RecordedNode {
     pub server: MockHttpServer,
     pub unrecorded: Arc<AtomicUsize>,
+    pub asked: Arc<Mutex<Vec<String>>>,
 }
 
 impl RecordedNode {
     pub(super) async fn spawn(recording: Recording) -> Self {
         let unrecorded = Arc::new(AtomicUsize::new(0));
         let missed = Arc::clone(&unrecorded);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let named = Arc::clone(&asked);
         let recording = Arc::new(recording);
         let server = spawn_http_server(move |request| {
             let body: Value = serde_json::from_str(&request.body).ok()?;
             let answer = |call: &Value| -> Value {
                 let id = call["id"].clone();
                 match recording.answer(call) {
-                    Some(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                    Some(Answer { what, result }) => {
+                        if let Some(what) = what {
+                            named
+                                .lock()
+                                .expect("asked lock")
+                                .push(what);
+                        }
+                        json!({"jsonrpc": "2.0", "id": id, "result": result})
+                    }
                     None => {
                         missed.fetch_add(1, Ordering::SeqCst);
                         json!({
@@ -612,12 +644,16 @@ impl RecordedNode {
             };
             let reply = match &body {
                 Value::Array(calls) => Value::Array(calls.iter().map(answer).collect()),
-                call => answer(call),
+                call @ (Value::Null |
+                Value::Bool(_) |
+                Value::Number(_) |
+                Value::String(_) |
+                Value::Object(_)) => answer(call),
             };
             Some(MockResponse { status: "200 OK", body: reply.to_string(), delay: Duration::ZERO })
         })
         .await;
-        Self { server, unrecorded }
+        Self { server, unrecorded, asked }
     }
 }
 
@@ -1500,5 +1536,41 @@ pub(super) fn pool(byte: u8) -> FakePool {
         venue_minimum: None,
         labels: [Vec::new(), Vec::new()],
         band_wad: BAND,
+    }
+}
+
+/// The structs the pool's hook answers with, transcribed from the contracts at commit
+/// `dfbabab1595a913dd3da494687b169a9c80a4d1c` (the build deployed on Ethereum; Base's and BNB
+/// Chain's builds hold the same `EverlongHook.sol`): `EverlongHook.sol:52-101` (`Leverage`, and
+/// `Params`, whose leading 27 words are given by width), `LeverageLib.sol:109-118` (`State`) and
+/// `IPairHook.sol:27-60, 93-101` (`PairRequest`, `PairFill`), with the two views the sampler
+/// calls on the hook.
+pub(super) mod everlong_hook {
+    alloy::sol! {
+        struct Leverage {
+            uint64 spreadWad; uint64 spreadDnWad; uint64 upCapWad; uint64 dnCapWad;
+            uint64 ceilingWad; uint64 bandWad; bool feedGate; uint64 upFloorWad;
+        }
+        struct Params {
+            uint256[27] head; Leverage lev;
+        }
+        struct State {
+            uint256 cvWad; uint256 debtWad; uint256 crMarkWad; uint256 crFeedWad;
+            bool upActive; bool dnActive; uint256 bidWad; uint256 askWad;
+        }
+        struct PairRequest {
+            address sender; address tokenIn; address tokenOut; uint8 indexIn; uint8 indexOut;
+            uint16 mode; uint16 features; uint16 protocolFeeBp; uint64 feeFloorWad;
+            uint64 feeCapWad; uint64 bandWad; uint256 usdIn; uint256 usdOut; uint256 amountIn;
+            uint256 maxAmountOut; uint256 heldIn; uint256 suppliedIn; uint256 postedIn;
+            uint256 owedIn; uint256 heldOut; uint256 suppliedOut; uint256 postedOut;
+            uint256 owedOut; uint256 restHeldN18; uint256 restOwedN18; uint256 extension;
+        }
+        struct PairFill {
+            uint256 amountInUsed; uint256 grossOut; uint256 feeOut; uint256 feeWad;
+            uint256 spotAfterN36; uint256 xAfter; uint256 protocolFeeOut;
+        }
+        function quotePair(PairRequest calldata r) external view returns (PairFill memory);
+        function levState(PairRequest calldata r) external view returns (State memory st);
     }
 }

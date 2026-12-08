@@ -9,20 +9,8 @@
 //! rule never quotes more than the pool pays, and each control, the rule with one of its steps left
 //! out or a word it reads forced, goes over where that step is what keeps the state safe.
 //!
-//! What these tests do not reach: the sampler, the ladder's rule and the settling of answers run
-//! here on `MaxOfTwoPool` alone, a fake written beside them, never on a deployed pool or hook nor
-//! on state recorded from one. No pool this feed serves, one over an `EverlongHook` of a listed
-//! class, is deployed on Ethereum, Base or BNB Chain (see the flamm module's "What this integration
-//! depends on"), and the one pool the deployed factory holds is priced by the Efficient PropAMM
-//! front: its `previewSwap` refuses in any block without its maker's update, and its answers are
-//! not an Everlong hook's. What a chain does answer is recorded and replayed: discovery's reads of
-//! the deployed factories and of that pool, at a named block (`testdata/recorded_*.json`; the
-//! feed's `discovery_on_the_deployed_factories_serves_no_pool` and the reader's
-//! `the_deployed_pools_answers_decode_as_the_reader_reads_them`). The four held-repay guard
-//! vectors measured on a fork of BSC (`testdata/held_repay_guard_vectors.json`) name no pool,
-//! factory or block, so they cannot be read again. Once a served pool exists, record its
-//! `previewSwap`, `pairRequest`, `quotePair`, `levState` and `params()` answers at its creation and
-//! at a busy later block, and replay these walks and the settling rule on them.
+//! The pool is `MaxOfTwoPool`, a fake written beside the sampler, whose hook answers decode with
+//! the structs transcribed from the hook's source.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -58,10 +46,12 @@ use super::{
         Row, Rule, Segment, Side, Terms, Trust, ABOVE_SHIFT, ANSWER_BITS, DUST_OUT,
     },
     reader::{
-        pairRequestCall, previewSwapCall, sampler_limits, smallest_rung, FlammSampler,
-        LEV_STATE_SELECTOR, QUOTE_PAIR_SELECTOR, SAMPLER_RESERVE_GAS, SAMPLER_RUNTIME, SAMPLER_TAG,
+        pairRequestCall, paramsCall, previewSwapCall, row_of, sampler_limits, smallest_rung,
+        FlammSampler, LEV_STATE_SELECTOR, QUOTE_PAIR_SELECTOR, SAMPLER_RESERVE_GAS,
+        SAMPLER_RUNTIME, SAMPLER_TAG,
     },
     router,
+    test_support::everlong_hook::{levStateCall, quotePairCall, Params},
 };
 
 const POOL_RUNTIME: &[u8] = include_bytes!("testdata/MaxOfTwoPool.evm.runtime");
@@ -1301,6 +1291,49 @@ fn every_client_runs_the_same_bytes_built_from_the_same_source() {
     let mut tag = [0u8; 32];
     tag[..4].copy_from_slice(&SAMPLER_TAG);
     assert_eq!(output[..], tag[..]);
+}
+
+/// The fake pool answers its hook's three views in the layouts of the hook's source: the structs
+/// transcribed from it decode `params()` to the leverage row the fake holds, `quotePair` to a fill
+/// whose fee rate is the curve fee, and `levState` to a state with the fake's value and top bid.
+#[test]
+fn the_fake_pool_answers_the_hooks_views_in_the_sources_layouts() {
+    use alloy::sol_types::SolValue;
+
+    let fake = Fake::base();
+    let evm = Evm::new(&fake);
+    let ask = |data: Vec<u8>| {
+        let ExecutionResult::Success { output: Output::Call(output), .. } =
+            evm.call(taker(), POOL, data.into(), DEFAULT_PROBE_GAS)
+        else {
+            panic!("the fake pool refused a view of its hook");
+        };
+        output
+    };
+    // the two requests are 26 words, which the fake answers whatever they hold
+    let request = |selector: [u8; 4]| {
+        let mut data = selector.to_vec();
+        data.extend_from_slice(&[0u8; 26 * 32]);
+        data
+    };
+
+    let params = ask(paramsCall {}.abi_encode());
+    let words = paramsCall::abi_decode_returns(&params).expect("params() answers 35 words");
+    assert_eq!(row_of(&words), fake.row());
+    let lev = Params::abi_decode(&params)
+        .expect("params() decodes as the hook's Params")
+        .lev;
+    assert_eq!(
+        [lev.spreadWad, lev.spreadDnWad, lev.upCapWad, lev.dnCapWad, lev.bandWad].map(U256::from),
+        [P_SPREAD, P_SPREAD_DN, P_UP_CAP, P_DN_CAP, P_BAND].map(|slot| fake.get(slot))
+    );
+
+    let fill = quotePairCall::abi_decode_returns(&ask(request(quotePairCall::SELECTOR)))
+        .expect("quotePair answers a PairFill");
+    assert_eq!(fill.feeWad, fake.get(CURVE_FEE));
+    let state = levStateCall::abi_decode_returns(&ask(request(levStateCall::SELECTOR)))
+        .expect("levState answers a State");
+    assert_eq!((state.cvWad, state.bidWad), (fake.get(CV), fake.get(BID)));
 }
 
 /// The pool and its hook see the address whose code the sampler is, so they price as they do for
