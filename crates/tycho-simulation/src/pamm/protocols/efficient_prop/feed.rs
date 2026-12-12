@@ -30,8 +30,9 @@ use crate::{
         state::{CreditGas, Deadline, EfficientPropState, GasChain},
         telemetry::{self, PollOutcome},
         EfficientPropDeployment, ASK_VALID_UNTIL_MS_ATTRIBUTE, BASE_IMPLEMENTATION_CODEHASH,
-        BASE_PRICE_SOURCES, BID_VALID_UNTIL_MS_ATTRIBUTE, BNB_IMPLEMENTATION_CODEHASH,
-        ETHEREUM_IMPLEMENTATION_CODEHASH, ETHEREUM_PRICE_SOURCES, EXPECTED_GAS_ATTRIBUTE,
+        BASE_PRICE_SOURCES, BASE_UPGRADED_IMPLEMENTATION_CODEHASH, BID_VALID_UNTIL_MS_ATTRIBUTE,
+        BNB_IMPLEMENTATION_CODEHASH, ETHEREUM_IMPLEMENTATION_CODEHASH, ETHEREUM_PRICE_SOURCES,
+        ETHEREUM_UPGRADED_IMPLEMENTATION_CODEHASH, EXPECTED_GAS_ATTRIBUTE,
         FALLBACK_PROTOCOL_SYSTEM, GAS_LIMIT_ADDITION_ATTRIBUTE, PAMM_ADDRESS_ATTRIBUTE,
         PROTOCOL_SYSTEM, PROTOCOL_TYPE, QUOTE_LAYOUT_BUILDER, TIP_CAP_WEI_ATTRIBUTE,
         VALID_FROM_BLOCK_ATTRIBUTE,
@@ -144,7 +145,10 @@ impl EfficientPropFeedBuilder {
     pub fn ethereum(book_config: BookFeedConfig, rpc_url: String) -> Self {
         Self::new(book_config, rpc_url, EfficientPropDeployment::ethereum())
             .approved_price_sources(ETHEREUM_PRICE_SOURCES)
-            .with_implementation_code_hashes([bytes32(ETHEREUM_IMPLEMENTATION_CODEHASH)])
+            .with_implementation_code_hashes([
+                bytes32(ETHEREUM_IMPLEMENTATION_CODEHASH),
+                bytes32(ETHEREUM_UPGRADED_IMPLEMENTATION_CODEHASH),
+            ])
             .preset_for(Chain::Ethereum)
     }
 
@@ -160,7 +164,10 @@ impl EfficientPropFeedBuilder {
     pub fn base(book_config: BookFeedConfig, rpc_url: String) -> Self {
         Self::new(book_config, rpc_url, EfficientPropDeployment::base())
             .approved_price_sources(BASE_PRICE_SOURCES)
-            .with_implementation_code_hashes([bytes32(BASE_IMPLEMENTATION_CODEHASH)])
+            .with_implementation_code_hashes([
+                bytes32(BASE_IMPLEMENTATION_CODEHASH),
+                bytes32(BASE_UPGRADED_IMPLEMENTATION_CODEHASH),
+            ])
             .preset_for(Chain::Base)
     }
 
@@ -9413,7 +9420,12 @@ mod tests {
         fn the_ethereum_preset_is_the_recorded_deployment(#[case] recording: &str) {
             let poll: RecordedEthereumPoll = serde_json::from_str(recording).unwrap();
 
-            assert_eq!(EfficientPropDeployment::ethereum(), poll.deployment());
+            // the recorded implementation, then the one the front upgrade installs
+            let mut recorded = poll.deployment();
+            recorded
+                .implementations
+                .push(bytes(super::super::super::ETHEREUM_UPGRADED_IMPLEMENTATION));
+            assert_eq!(EfficientPropDeployment::ethereum(), recorded);
             assert_eq!(poll.price_sources, ETHEREUM_PRICE_SOURCES);
         }
 
@@ -10275,7 +10287,19 @@ mod tests {
         #[test]
         fn the_base_and_bnb_presets_are_their_records() {
             let ethereum = EfficientPropDeployment::ethereum();
-            for deployment in [EfficientPropDeployment::base(), EfficientPropDeployment::bnb()] {
+            let standing = bytes(address!("48C6efab497EeC8501483Ceb23B6623f626d8371"));
+            // Base lists the upgraded implementation of its own beside the standing one, BNB Chain
+            // the standing one alone: no upgraded implementation is reviewed for it
+            for (deployment, implementations) in [
+                (
+                    EfficientPropDeployment::base(),
+                    vec![
+                        standing.clone(),
+                        bytes(super::super::super::BASE_UPGRADED_IMPLEMENTATION),
+                    ],
+                ),
+                (EfficientPropDeployment::bnb(), vec![standing]),
+            ] {
                 assert_eq!(
                     deployment.front,
                     bytes(address!("0000000000403aeB66691063CC2fD42E71d6AcD6"))
@@ -10284,13 +10308,16 @@ mod tests {
                     deployment.factory,
                     bytes(address!("39eD9993449C96503f6a629cCD2BB5F132D7cc93"))
                 );
-                assert_eq!(
-                    deployment.implementations,
-                    vec![bytes(address!("48C6efab497EeC8501483Ceb23B6623f626d8371"))]
-                );
+                assert_eq!(deployment.implementations, implementations);
             }
             assert_eq!(EfficientPropDeployment::base().quote_layout, None);
-            assert_eq!(EfficientPropDeployment::bnb(), ethereum);
+            assert_eq!(
+                EfficientPropDeployment::bnb(),
+                EfficientPropDeployment {
+                    implementations: EfficientPropDeployment::bnb().implementations,
+                    ..ethereum
+                }
+            );
         }
 
         /// A preset of one chain does not build for another: the front, its factory and its
@@ -10330,29 +10357,126 @@ mod tests {
         #[case::ethereum(
             EfficientPropFeedBuilder::ethereum as Preset,
             Chain::Ethereum,
-            b256!("ed09aca39254f4b0c9daaa2cc72f2ddfe9242600c541e1fdda845926486b6378")
+            vec![
+                b256!("ed09aca39254f4b0c9daaa2cc72f2ddfe9242600c541e1fdda845926486b6378"),
+                b256!("eba427e4cbc4c7566d6b7875f46d6f742f7fc01bd168efa4f471b1c856b22753"),
+            ]
         )]
         #[case::base(
             EfficientPropFeedBuilder::base as Preset,
             Chain::Base,
-            b256!("614d29e839560fe31787583f5e133e2de8157aeb58d63c4f92806d04dca00b66")
+            vec![
+                b256!("614d29e839560fe31787583f5e133e2de8157aeb58d63c4f92806d04dca00b66"),
+                b256!("45d8379e8666700e4e02d81b7f87dd99e074127c50694b05135d71bc44f2aaae"),
+            ]
         )]
         #[case::bnb(
             EfficientPropFeedBuilder::bnb as Preset,
             Chain::Bsc,
-            b256!("2aa41223971899b7002026d8a4b6e693b253e647ea3cec7df158424803a711b9")
+            vec![b256!("2aa41223971899b7002026d8a4b6e693b253e647ea3cec7df158424803a711b9")]
         )]
         fn each_preset_pins_its_chains_implementation_code(
             #[case] preset: Preset,
             #[case] chain: Chain,
-            #[case] hash: B256,
+            #[case] hashes: Vec<B256>,
         ) {
             let config = BookFeedConfig { chain, ..book_config() };
 
             let builder = preset(config, "http://node".into());
 
-            assert_eq!(builder.implementation_code_hashes, vec![bytes32(hash)]);
+            assert_eq!(
+                builder.implementation_code_hashes,
+                hashes
+                    .into_iter()
+                    .map(bytes32)
+                    .collect::<Vec<_>>()
+            );
             assert_eq!(builder.preset_chain, Some(chain));
+        }
+
+        /// Each preset lists the implementation the front runs and the one its upgrade installs
+        /// (BNB Chain's: the standing one alone, no upgraded one is reviewed there), so the feed
+        /// serves across the upgrade and across a rollback; a third ends the feed.
+        #[rstest]
+        #[case::ethereum(
+            EfficientPropFeedBuilder::ethereum as Preset,
+            Chain::Ethereum,
+            Some(address!("8458507f488BFB365794ac96Dd0488AF0029aE38"))
+        )]
+        #[case::base(
+            EfficientPropFeedBuilder::base as Preset,
+            Chain::Base,
+            Some(address!("474C9d3a9ae09EC37cE3234996A58F62487d2B66"))
+        )]
+        #[case::bnb(EfficientPropFeedBuilder::bnb as Preset, Chain::Bsc, None)]
+        fn each_preset_lists_the_standing_and_the_upgraded_implementation(
+            #[case] preset: Preset,
+            #[case] chain: Chain,
+            #[case] upgraded: Option<Address>,
+        ) {
+            let config = BookFeedConfig { chain, ..book_config() };
+            let reader = preset(config, "http://node".into())
+                .state_urls(
+                    ["http://state".to_string()]
+                        .into_iter()
+                        .filter(|_| chain != Chain::Base),
+                )
+                .build()
+                .unwrap()
+                .source
+                .reader;
+
+            assert!(reader
+                .check_implementation(address!("48C6efab497EeC8501483Ceb23B6623f626d8371"))
+                .is_ok());
+            if let Some(upgraded) = upgraded {
+                assert!(reader
+                    .check_implementation(upgraded)
+                    .is_ok());
+            }
+            for third in [
+                Address::repeat_byte(0x99),
+                // another chain's upgraded implementations are thirds here
+                address!("5f116E6B013680c5F6da58Ecd2Cb887AA9d77223"),
+                address!("8458507f488BFB365794ac96Dd0488AF0029aE38"),
+            ]
+            .into_iter()
+            .filter(|third| Some(*third) != upgraded)
+            {
+                let error = reader
+                    .check_implementation(third)
+                    .unwrap_err();
+                assert!(matches!(error, FeedError::Fatal(_)), "{error}");
+            }
+        }
+
+        /// A pinned set of code hashes holds both builds: code hashing to either passes, any
+        /// other code is fatal.
+        #[test]
+        fn pinned_code_hashes_hold_both_builds_and_refuse_a_third() {
+            let (standing, upgraded, third) =
+                (&[1u8, 2, 3][..], &[4u8, 5, 6][..], &[7u8, 8, 9][..]);
+            let reader = EfficientPropFeedBuilder::base(book_config(), "http://node".into())
+                .with_implementation_code_hashes([
+                    bytes32(keccak256(standing)),
+                    bytes32(keccak256(upgraded)),
+                ])
+                .build()
+                .unwrap()
+                .source
+                .reader;
+            let found = Address::repeat_byte(0x11);
+
+            assert!(reader
+                .check_implementation_code(found, standing)
+                .is_ok());
+            assert!(reader
+                .check_implementation_code(found, upgraded)
+                .is_ok());
+            let error = reader
+                .check_implementation_code(found, third)
+                .unwrap_err();
+            assert!(matches!(error, FeedError::Fatal(_)), "{error}");
         }
 
         /// With code hashes pinned, the implementation a poll finds has its code read the first

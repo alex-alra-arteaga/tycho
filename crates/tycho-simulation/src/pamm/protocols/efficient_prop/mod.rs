@@ -758,7 +758,7 @@
 //! factory serves that front and that the front's `CELL_CODEHASH` is the configured one: a mismatch
 //! ends the feed, so nothing is listed that cannot be simulated.
 
-use alloy::primitives::{address, b256, B256};
+use alloy::primitives::{address, b256, Address, B256};
 use tycho_common::Bytes;
 
 mod desks;
@@ -886,13 +886,31 @@ pub(super) const BASE_IMPLEMENTATION_CODEHASH: B256 =
 pub(super) const BNB_IMPLEMENTATION_CODEHASH: B256 =
     b256!("2aa41223971899b7002026d8a4b6e693b253e647ea3cec7df158424803a711b9");
 
+/// The implementation the front runs now, at one address on every chain.
+pub(super) const STANDING_IMPLEMENTATION: Address =
+    address!("48C6efab497EeC8501483Ceb23B6623f626d8371");
+
+/// The implementation a front upgrade installs on Ethereum, and its runtime code hash. Listed
+/// beside the standing one, so the feed serves across the upgrade and across a rollback.
+pub(super) const ETHEREUM_UPGRADED_IMPLEMENTATION: Address =
+    address!("8458507f488BFB365794ac96Dd0488AF0029aE38");
+pub(super) const ETHEREUM_UPGRADED_IMPLEMENTATION_CODEHASH: B256 =
+    b256!("eba427e4cbc4c7566d6b7875f46d6f742f7fc01bd168efa4f471b1c856b22753");
+
+/// The same on Base.
+pub(super) const BASE_UPGRADED_IMPLEMENTATION: Address =
+    address!("474C9d3a9ae09EC37cE3234996A58F62487d2B66");
+pub(super) const BASE_UPGRADED_IMPLEMENTATION_CODEHASH: B256 =
+    b256!("45d8379e8666700e4e02d81b7f87dd99e074127c50694b05135d71bc44f2aaae");
+
 impl EfficientPropDeployment {
     /// The front deployed on Ethereum, as this integration was checked against it and as its
     /// recorded polls hold it (`testdata/`): the front proxy
     /// `0x0000000000403aeB66691063CC2fD42E71d6AcD6`, its listing-door factory
     /// `0x39eD9993449C96503f6a629cCD2BB5F132D7cc93`, the quote layout
-    /// [`QUOTE_LAYOUT_BUILDER`], the desk contracts' creation code hash and the one
-    /// implementation checked, `0x48C6efab497EeC8501483Ceb23B6623f626d8371`.
+    /// [`QUOTE_LAYOUT_BUILDER`], the desk contracts' creation code hash and the two
+    /// implementations checked, the standing `0x48C6efab497EeC8501483Ceb23B6623f626d8371` and the
+    /// one the front upgrade installs, `0x8458507f488BFB365794ac96Dd0488AF0029aE38`.
     ///
     /// The feed still checks each of them against the chain: the factory's `FRONT`, the front's
     /// `CELL_CODEHASH`, and at every poll the implementation the proxy runs, so after an upgrade
@@ -917,11 +935,14 @@ impl EfficientPropDeployment {
                     .0
                     .to_vec(),
             )),
-            implementations: vec![Bytes::from(
-                address!("48C6efab497EeC8501483Ceb23B6623f626d8371")
-                    .0
-                    .to_vec(),
-            )],
+            implementations: vec![
+                Bytes::from(STANDING_IMPLEMENTATION.0.to_vec()),
+                Bytes::from(
+                    ETHEREUM_UPGRADED_IMPLEMENTATION
+                        .0
+                        .to_vec(),
+                ),
+            ],
         }
     }
 
@@ -942,6 +963,10 @@ impl EfficientPropDeployment {
                     .0
                     .to_vec(),
             )),
+            implementations: vec![
+                Bytes::from(STANDING_IMPLEMENTATION.0.to_vec()),
+                Bytes::from(BASE_UPGRADED_IMPLEMENTATION.0.to_vec()),
+            ],
             ..Self::ethereum()
         }
     }
@@ -955,7 +980,11 @@ impl EfficientPropDeployment {
     /// The implementation is named by its address, as for [`Self::base`]. The feed checks each
     /// value against the chain as for [`Self::ethereum`].
     pub fn bnb() -> Self {
-        Self::ethereum()
+        Self {
+            // no upgraded implementation is reviewed for BNB Chain yet: the standing one alone
+            implementations: vec![Bytes::from(STANDING_IMPLEMENTATION.0.to_vec())],
+            ..Self::ethereum()
+        }
     }
 }
 

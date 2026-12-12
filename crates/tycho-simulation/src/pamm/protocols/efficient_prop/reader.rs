@@ -4388,7 +4388,7 @@ impl DoorsReader {
     }
 
     /// Fails fatally when the front runs an implementation outside the allow-list.
-    fn check_implementation(&self, found: Address) -> Result<(), FeedError> {
+    pub(super) fn check_implementation(&self, found: Address) -> Result<(), FeedError> {
         if !self.implementations.contains(&found) {
             return Err(FeedError::Fatal(format!(
                 "Efficient PropAMM: the front proxy {} runs implementation {found}, which is not \
@@ -4467,7 +4467,11 @@ impl DoorsReader {
     /// hashes: the proxy runs code this feed was not built for, as where a preset of one chain
     /// was given a node of another, at whose same address another code runs. Code that matches
     /// is not read again.
-    fn check_implementation_code(&self, found: Address, code: &[u8]) -> Result<(), FeedError> {
+    pub(super) fn check_implementation_code(
+        &self,
+        found: Address,
+        code: &[u8],
+    ) -> Result<(), FeedError> {
         let hash = keccak256(code);
         if !self
             .implementation_codehashes
