@@ -22,7 +22,10 @@ use crate::{
         sim::{self, SwapDirection},
     },
     evm::protocol::u256_num::{biguint_to_uint, u256_to_biguint},
-    pamm::protocols::efficient_prop::ladder::{FillPath, Ladder, Refusal},
+    pamm::protocols::efficient_prop::{
+        ladder::{FillPath, Ladder, Refusal},
+        Generation,
+    },
 };
 
 /// What a listing's fill reads besides its operator's word, which the gas charged follows (see
@@ -190,25 +193,39 @@ const ETHEREUM_MEASURED: [MeasuredPair; 4] = [
     },
 ];
 
+/// PLACEHOLDER, filled from the ladder generation's gas gate after its deploy: every pair measured
+/// on that generation's front on Ethereum, as [`ETHEREUM_MEASURED`] holds the first generation's.
+/// Empty until then, so no listing of that front is charged a figure of this crate's own: sent
+/// direct, it is served only where its caller names its gas. The first generation's figures do
+/// not stand for it: its fill reads a ladder and a board word where the first read a depth post,
+/// and its desk contracts are other code.
+const LADDER_ETHEREUM_MEASURED: [MeasuredPair; 0] = [];
+
 /// The figures a listing whose fill reads `reads`, whose pair of `base` and `quote` sits at `pair`
-/// in its pool, is charged on `chain` where no gas is named for it: `(selling base, buying base)`.
+/// in its pool, is charged on `chain` on a front of `generation` where no gas is named for it:
+/// `(selling base, buying base)`.
 ///
-/// On Ethereum, its own pair's measured figures ([`ETHEREUM_MEASURED`]), and none for any other
-/// listing. On Base and BNB Chain, none: no fill of the deployed build has been measured there,
-/// so a listing there is served only where its caller names its gas
-/// ([`EfficientPropFeedBuilder::credit_listing`]).
+/// On Ethereum, its own pair's measured figures on its generation's front ([`ETHEREUM_MEASURED`],
+/// [`LADDER_ETHEREUM_MEASURED`]), and none for any other listing. On Base and BNB Chain, none: no
+/// fill of the deployed build has been measured there, so a listing there is served only where
+/// its caller names its gas ([`EfficientPropFeedBuilder::credit_listing`]).
 ///
 /// [`EfficientPropFeedBuilder::credit_listing`]:
 /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::credit_listing
 pub(super) fn swap_gas(
     chain: GasChain,
+    generation: Generation,
     reads: FillReads,
     pair: PairPlace,
     base: &Bytes,
     quote: &Bytes,
 ) -> Option<(u64, u64)> {
+    let measured: &[MeasuredPair] = match generation {
+        Generation::Depth => &ETHEREUM_MEASURED,
+        Generation::Ladder => &LADDER_ETHEREUM_MEASURED,
+    };
     match chain {
-        GasChain::Ethereum if reads == FillReads::Source => ETHEREUM_MEASURED
+        GasChain::Ethereum if reads == FillReads::Source => measured
             .iter()
             .find(|measured| {
                 measured.place == pair &&
@@ -583,6 +600,9 @@ pub struct EfficientPropState {
     pub(super) pair: PairPlace,
     /// The chain whose measured figures the gas charged follows (see [`swap_gas`]).
     pub(super) gas_chain: GasChain,
+    /// The generation of the listing's front, whose measured figures the gas charged follows
+    /// (see [`swap_gas`]).
+    pub(super) generation: Generation,
     /// On a credit listing, the gas configured for its fills, which every swap of it is charged in
     /// place of [`swap_gas`], by the path its size takes. Absent from the serialized state of any
     /// other listing.
@@ -641,6 +661,7 @@ impl EfficientPropState {
             reads,
             pair,
             gas_chain,
+            generation: Generation::Depth,
             credit,
             pool_lacks_base: false,
             pool_lacks_quote: false,
@@ -649,6 +670,12 @@ impl EfficientPropState {
             ask_until: None,
             priced_block: None,
         }
+    }
+
+    /// This state, of a listing on a front of `generation`.
+    pub(super) fn with_generation(mut self, generation: Generation) -> Self {
+        self.generation = generation;
+        self
     }
 
     /// This state, priced for the block `priced_block` names under its overrides.
@@ -744,6 +771,7 @@ impl EfficientPropState {
     fn measured_gas(&self) -> Option<(u64, u64)> {
         swap_gas(
             self.gas_chain,
+            self.generation,
             self.reads,
             self.pair,
             &self.base_token.address,
@@ -1499,6 +1527,7 @@ mod tests {
     #[case::what_it_reads("reads")]
     #[case::its_pair("pair")]
     #[case::its_chain("gas_chain")]
+    #[case::its_front_s_generation("generation")]
     fn a_state_missing_a_gas_class_field_is_refused(#[case] field: &str) {
         let mut json = serde_json::to_value(weth_usdc_state()).unwrap();
         json.as_object_mut()

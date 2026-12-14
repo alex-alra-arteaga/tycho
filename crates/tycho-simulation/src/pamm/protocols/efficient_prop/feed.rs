@@ -29,9 +29,11 @@ use crate::{
         reader::{lagging, DoorRead, DoorsRead, DoorsReader, Hold, Samples},
         state::{CreditGas, Deadline, EfficientPropState, GasChain},
         telemetry::{self, PollOutcome},
-        EfficientPropDeployment, ASK_VALID_UNTIL_MS_ATTRIBUTE, BASE_IMPLEMENTATION_CODEHASH,
-        BASE_PRICE_SOURCES, BASE_UPGRADED_IMPLEMENTATION_CODEHASH, BID_VALID_UNTIL_MS_ATTRIBUTE,
-        BNB_IMPLEMENTATION_CODEHASH, ETHEREUM_IMPLEMENTATION_CODEHASH, ETHEREUM_PRICE_SOURCES,
+        walk::SideWalk,
+        EfficientPropDeployment, Generation, ASK_VALID_UNTIL_MS_ATTRIBUTE,
+        BASE_IMPLEMENTATION_CODEHASH, BASE_PRICE_SOURCES, BASE_UPGRADED_IMPLEMENTATION_CODEHASH,
+        BID_VALID_UNTIL_MS_ATTRIBUTE, BNB_IMPLEMENTATION_CODEHASH,
+        ETHEREUM_IMPLEMENTATION_CODEHASH, ETHEREUM_PRICE_SOURCES,
         ETHEREUM_UPGRADED_IMPLEMENTATION_CODEHASH, EXPECTED_GAS_ATTRIBUTE,
         FALLBACK_PROTOCOL_SYSTEM, GAS_LIMIT_ADDITION_ATTRIBUTE, PAMM_ADDRESS_ATTRIBUTE,
         PROTOCOL_SYSTEM, PROTOCOL_TYPE, QUOTE_LAYOUT_BUILDER, TIP_CAP_WEI_ATTRIBUTE,
@@ -706,6 +708,10 @@ impl EfficientPropFeedBuilder {
             .iter()
             .map(|implementation| address(implementation, "front implementation"))
             .collect::<Result<Vec<_>, _>>()?;
+        let (front, factory) = (address(front, "front")?, address(factory, "factory")?);
+        // The front's generation, by its desk contracts' code hash, which every poll holds to
+        // the front's own answer.
+        let generation = cell_codehash.map_or(Generation::Depth, Generation::of_desk_code);
         // A poll's books are published when its fetch ends, at most a request timeout after it
         // starts; a published snapshot is served until the next one or until it is withdrawn, at
         // most its age limit; and a route priced from it then needs time to land. A book must
@@ -743,8 +749,8 @@ impl EfficientPropFeedBuilder {
         let mut reader = DoorsReader::new(
             rpc_url,
             self.book_config.chain,
-            address(front, "front")?,
-            address(factory, "factory")?,
+            front,
+            factory,
             cell_codehash,
             implementations,
             self.rungs,
@@ -766,6 +772,7 @@ impl EfficientPropFeedBuilder {
                     usd_quote_tokens: Arc::new(self.usd_quote_tokens),
                     landing_ms: millis(landing_allowance),
                     gas_chain,
+                    generation,
                 },
                 hold_ms,
                 served_ms: millis(served),
@@ -977,6 +984,8 @@ pub(super) struct EfficientPropBookAssembler {
     pub(super) landing_ms: u64,
     /// The chain whose measured gas the states charge.
     pub(super) gas_chain: GasChain,
+    /// The generation of the front, whose measured gas the states charge.
+    pub(super) generation: Generation,
 }
 
 impl EfficientPropBookAssembler {
@@ -1102,6 +1111,7 @@ impl EfficientPropBookAssembler {
         let mut deadlines = [None, None];
         let mut side = |samples: &Samples,
                         route_from: Option<U256>,
+                        walk: Option<SideWalk>,
                         runs_out_ms: u64,
                         holds: bool,
                         side_until_ms: u64,
@@ -1150,12 +1160,31 @@ impl EfficientPropBookAssembler {
                 );
                 return Ladder::from_samples(&[], None);
             }
-            Ladder::from_samples(samples, route_from)
+            let ladder = Ladder::from_samples(samples, route_from);
+            let Some(walk) = walk.filter(|_| !ladder.is_empty()) else {
+                return ladder;
+            };
+            // Between its samples the side quotes the front's own walk of it, where that walk
+            // paid exactly what the door quoted at every one of them; else its chords.
+            ladder
+                .clone()
+                .with_walk(walk)
+                .unwrap_or_else(|why| {
+                    warn!(
+                        listing = door.listing,
+                        door = %door.door,
+                        side = name,
+                        %why,
+                        "side quoted along its chords: the front's walk of it differs from the door"
+                    );
+                    ladder
+                })
         };
         let credit = door.credit.as_ref();
         let bid = side(
             &door.bid,
             credit.and_then(|credit| credit.bid_route_from),
+            door.bid_walk,
             door.bid_runs_out_ms,
             door.bid_holds,
             door.bid_until_ms,
@@ -1164,6 +1193,7 @@ impl EfficientPropBookAssembler {
         let ask = side(
             &door.ask,
             credit.and_then(|credit| credit.ask_route_from),
+            door.ask_walk,
             door.ask_runs_out_ms,
             door.ask_holds,
             door.ask_until_ms,
@@ -1191,6 +1221,7 @@ impl EfficientPropBookAssembler {
                 .map(|credit| credit.gas)
                 .or(door.named_gas),
         )
+        .with_generation(self.generation)
         .with_pool_lacking(door.pool_lacks.0, door.pool_lacks.1)
         // A listing with a credit mode is sent direct: the router's quote of its door would run
         // its route once more, which the gas named for it does not count.
@@ -7984,7 +8015,7 @@ mod tests {
                     firm: pair_word(firm_slot).await,
                 };
                 let quote = SLOT_RULE
-                    .slots(&place, cell, view.wordIndex, head)
+                    .slots(&place, cell, view.wordIndex, head, Generation::Depth)
                     .unwrap();
                 let known = |token: &Address| {
                     config

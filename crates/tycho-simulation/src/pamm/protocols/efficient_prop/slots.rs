@@ -7,13 +7,15 @@
 //!   the block of the last stop; slots 2 and 3 name the registry and the word key. Only the front's
 //!   operations write them;
 //! - slot `0x100 + i`, pair `i`'s quote word: [0-31] the stamp, the block that wrote it, [32-62]
-//!   the desk epoch it was written under, [201] carry, [205] firm state;
-//! - slot `0x200 + i`, pair `i`'s firm word, which counts only where the quote word's bit 205 is
+//!   the desk epoch it was written under, and its carry and firm state at the bits of its
+//!   generation ([`QuoteBits`]): [201] carry and [205] firm state on the first generation's desk
+//!   contracts, [63] carry and [252] firm state on the ladder generation's;
+//! - slot `0x200 + i`, pair `i`'s firm word, which counts only where the quote word's firm bit is
 //!   set.
 //!
 //! `i` is the listing's word index, from the front's `doorView`. A state map's answer covers a
 //! listing only where it writes the listing's quote word with a stamp the front fills at the map's
-//! block ([`fills_at`]), under the desk epoch the chain's head holds, on a desk the
+//! block ([`ListingSlots::fills_at`]), under the desk epoch the chain's head holds, on a desk the
 //! head has not stopped, and writes no desk-level slot ([`ListingSlots::is_foreign`]). The desk
 //! word is read from the chain's head, never from an answer: a pair's word shows neither a stop
 //! nor the epoch of a later revive. Only the listing's own slots are taken from the answer
@@ -28,7 +30,10 @@ use alloy::{
     sol_types::SolCall,
 };
 
-use crate::pamm::protocols::efficient_prop::reader::{call, deskCellOfCall};
+use crate::pamm::protocols::efficient_prop::{
+    reader::{call, deskCellOfCall},
+    Generation,
+};
 
 /// The rule the reader resolves every listing's desk contract and slots by.
 pub(super) const SLOT_RULE: SlotRule = SlotRule::Desk;
@@ -39,10 +44,24 @@ const DESK_WORD_SLOT: u64 = 1;
 const QUOTE_BASE: u64 = 0x100;
 /// Pair `i`'s firm word is at this plus `i`.
 const FIRM_BASE: u64 = 0x200;
-/// The quote word's carry bit: the word may fill in the block after its landing.
-const CARRY_BIT: usize = 201;
-/// The quote word's firm state bit: the firm word counts.
-const FIRM_BIT: usize = 205;
+/// Where a desk contract's quote word holds its carry (the word may fill in the block after its
+/// landing) and its firm state (the firm word counts), by the generation of its front: the first
+/// generation's at bits 201 and 205, the ladder generation's at 63 and 252, where its version
+/// fills bits 192-206 (`PropAMMDesk`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct QuoteBits {
+    carry: usize,
+    firm: usize,
+}
+
+impl QuoteBits {
+    pub(super) const fn of(generation: Generation) -> Self {
+        match generation {
+            Generation::Depth => Self { carry: 201, firm: 205 },
+            Generation::Ladder => Self { carry: 63, firm: 252 },
+        }
+    }
+}
 /// The desk word's stopped bit.
 const STOPPED_BIT: usize = 224;
 /// A desk contract's address is the CREATE2 child of the front at this flag or'd with the desk id.
@@ -93,17 +112,18 @@ impl SlotRule {
         }
     }
 
-    /// The listing at word index `word_index` of the desk contract `account`, from the front's
-    /// answer to [`Self::place_call`] and, read from `account` at the chain's head, the desk word
-    /// `head` and the pair's own words `head_quote` and `head_firm`; `None` where the answer does
-    /// not decode or names another contract than `account`, which the configured creation code
-    /// hash then does not give.
+    /// The listing at word index `word_index` of the desk contract `account`, of a front of
+    /// `generation`, from the front's answer to [`Self::place_call`] and, read from `account` at
+    /// the chain's head, the desk word `head` and the pair's own words `head_quote` and
+    /// `head_firm`; `None` where the answer does not decode or names another contract than
+    /// `account`, which the configured creation code hash then does not give.
     pub(super) fn slots(
         self,
         answer: &[u8],
         account: Address,
         word_index: u8,
         head: HeadWords,
+        generation: Generation,
     ) -> Option<ListingSlots> {
         match self {
             Self::Desk => {
@@ -115,6 +135,7 @@ impl SlotRule {
                         head: DeskHead::of(head.desk),
                         head_quote: head.quote,
                         head_firm: head.firm,
+                        bits: QuoteBits::of(generation),
                     }
                 })
             }
@@ -166,6 +187,8 @@ pub(super) struct ListingSlots {
     /// block must equal to be carried into the next block.
     pub head_quote: B256,
     pub head_firm: B256,
+    /// Where its quote word holds its carry and its firm state.
+    pub bits: QuoteBits,
 }
 
 impl ListingSlots {
@@ -187,28 +210,28 @@ impl ListingSlots {
             return true;
         }
         *word == self.head_quote &&
-            (!U256::from_be_bytes(word.0).bit(FIRM_BIT) ||
+            (!U256::from_be_bytes(word.0).bit(self.bits.firm) ||
                 firm.is_none_or(|firm| *firm == self.head_firm))
     }
 
     /// The slots the listing takes from the answer that covers it with quote word `word`: the
-    /// quote word, and the firm word only where the quote word's bit 205 is set.
+    /// quote word, and the firm word only where the quote word's firm bit is set.
     pub(super) fn claims(&self, word: &B256) -> BTreeSet<B256> {
         let mut claims = BTreeSet::from([self.quote_slot]);
-        if U256::from_be_bytes(word.0).bit(FIRM_BIT) {
+        if U256::from_be_bytes(word.0).bit(self.bits.firm) {
             claims.insert(self.firm_slot);
         }
         claims
     }
-}
 
-/// Whether the front fills the quote word `word` at block `number`: stamped that block, or the
-/// block before where the listing carries (`carries`: its carry life is set and its fence is not
-/// NONE) and the word does (its bit 201). The stamp keeps a block number's low 32 bits, and the
-/// front counts its age modulo 2^32.
-pub(super) fn fills_at(word: &B256, number: u64, carries: bool) -> bool {
-    let age = number.wrapping_sub(u64::from(stamp(word))) & u64::from(u32::MAX);
-    age == 0 || (age == 1 && carries && U256::from_be_bytes(word.0).bit(CARRY_BIT))
+    /// Whether the front fills the quote word `word` at block `number`: stamped that block, or the
+    /// block before where the listing carries (`carries`: its carry life is set and its fence is
+    /// not NONE) and the word does (its carry bit). The stamp keeps a block number's low 32 bits,
+    /// and the front counts its age modulo 2^32.
+    pub(super) fn fills_at(&self, word: &B256, number: u64, carries: bool) -> bool {
+        let age = number.wrapping_sub(u64::from(stamp(word))) & u64::from(u32::MAX);
+        age == 0 || (age == 1 && carries && U256::from_be_bytes(word.0).bit(self.bits.carry))
+    }
 }
 
 /// The block stamp of a quote word, a block number's low 32 bits.
@@ -251,9 +274,13 @@ mod tests {
     }
 
     fn listing(word_index: u8, head: U256) -> ListingSlots {
+        listing_of(Generation::Depth, word_index, head)
+    }
+
+    fn listing_of(generation: Generation, word_index: u8, head: U256) -> ListingSlots {
         let account = SLOT_RULE.account(FRONT, CODEHASH, 1);
         SLOT_RULE
-            .slots(&account.abi_encode(), account, word_index, head_words(head))
+            .slots(&account.abi_encode(), account, word_index, head_words(head), generation)
             .unwrap()
     }
 
@@ -279,10 +306,16 @@ mod tests {
         let account = SLOT_RULE.account(FRONT, CODEHASH, 1);
 
         assert!(SLOT_RULE
-            .slots(&Address::repeat_byte(1).abi_encode(), account, 0, head_words(U256::ZERO))
+            .slots(
+                &Address::repeat_byte(1).abi_encode(),
+                account,
+                0,
+                head_words(U256::ZERO),
+                Generation::Depth
+            )
             .is_none());
         assert!(SLOT_RULE
-            .slots(&[1, 2], account, 0, head_words(U256::ZERO))
+            .slots(&[1, 2], account, 0, head_words(U256::ZERO), Generation::Depth)
             .is_none());
     }
 
@@ -329,10 +362,10 @@ mod tests {
         let listing = listing(i, desk_word(epoch));
         let word = word(hex);
 
-        assert!(fills_at(&word, number, false));
+        assert!(listing.fills_at(&word, number, false));
         assert!(listing.under_head_epoch(&word));
-        assert!(!fills_at(&word, number - 1, true));
-        assert!(!fills_at(&word, number + 2, true));
+        assert!(!listing.fills_at(&word, number - 1, true));
+        assert!(!listing.fills_at(&word, number + 2, true));
     }
 
     /// The encoder the fakes write quote words with agrees with the builder's reference encoder on
@@ -359,10 +392,11 @@ mod tests {
     fn a_word_fills_the_block_after_only_where_listing_and_word_both_carry() {
         let carrying = word(VECTOR_WORDS[1].2);
         let not_carrying = word(VECTOR_WORDS[0].2);
+        let listing = listing(7, desk_word(3));
 
-        assert!(fills_at(&carrying, 26_460_202, true));
-        assert!(!fills_at(&carrying, 26_460_202, false));
-        assert!(!fills_at(&not_carrying, 26_460_201, true));
+        assert!(listing.fills_at(&carrying, 26_460_202, true));
+        assert!(!listing.fills_at(&carrying, 26_460_202, false));
+        assert!(!listing.fills_at(&not_carrying, 26_460_201, true));
     }
 
     /// The 31 bits all count: the epoch 16,847,216 (0x1011170) and 4,464 (0x1170) agree in their
@@ -401,6 +435,40 @@ mod tests {
 
         assert_eq!(with_firm, BTreeSet::from([seven.quote_slot, seven.firm_slot]));
         assert_eq!(without, BTreeSet::from([seven.quote_slot]));
+    }
+
+    /// A ladder generation desk contract's quote word (`PropAMMDesk`): [0-31] stamp | [32-62]
+    /// desk epoch | [63] carry | [64-191] the quote | [192-206] version | [252] firm state.
+    fn ladder_word(stamp: u64, carry: bool, version: u64, firm: bool) -> B256 {
+        B256::from(
+            U256::from(stamp & 0xffff_ffff) |
+                (U256::from(u8::from(carry)) << 63usize) |
+                (U256::from(0x16_e800_0d40u64) << 128usize) |
+                (U256::from(version & 0x7fff) << 192usize) |
+                (U256::from(u8::from(firm)) << 252usize),
+        )
+    }
+
+    /// On the ladder generation's desk contracts the carry is bit 63 and the firm state bit 252.
+    /// The first generation's bits 201 and 205 read the version's bits 9 and 13 there: a word of
+    /// version 0x2200 that neither carries nor is firm reads as both, and one that is both at
+    /// version 1 as neither.
+    #[test]
+    fn a_ladder_desk_word_carries_at_bit_63_and_is_firm_at_bit_252() {
+        let ladder = listing_of(Generation::Ladder, 7, desk_word(0));
+        let depth = listing(7, desk_word(0));
+        let neither = ladder_word(100, false, 0x2200, false);
+        let both = ladder_word(100, true, 1, true);
+
+        assert!(!ladder.fills_at(&neither, 101, true));
+        assert_eq!(ladder.claims(&neither), BTreeSet::from([ladder.quote_slot]));
+        assert!(ladder.fills_at(&both, 101, true));
+        assert_eq!(ladder.claims(&both), BTreeSet::from([ladder.quote_slot, ladder.firm_slot]));
+        // the first generation's bits on the same words, as the reader read them before
+        assert!(depth.fills_at(&neither, 101, true));
+        assert_eq!(depth.claims(&neither), BTreeSet::from([depth.quote_slot, depth.firm_slot]));
+        assert!(!depth.fills_at(&both, 101, true));
+        assert_eq!(depth.claims(&both), BTreeSet::from([depth.quote_slot]));
     }
 
     /// Only the pairs' words are not the front's: slots 0 to 3 and every other slot are foreign.

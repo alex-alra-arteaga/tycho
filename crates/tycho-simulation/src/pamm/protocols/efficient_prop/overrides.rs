@@ -26,7 +26,7 @@ use serde_json::Value;
 use tracing::{debug, warn};
 
 use crate::{
-    pamm::protocols::efficient_prop::slots::{fills_at, is_pair_slot, ListingSlots},
+    pamm::protocols::efficient_prop::slots::{is_pair_slot, ListingSlots},
     snapshot_feed::errors::FeedError,
 };
 
@@ -359,7 +359,7 @@ impl NextBlock {
     /// The state override the doors of `wanted` are asked under, and which of them it serves.
     ///
     /// An answer covers a listing only as [`Self::covering`] says: it writes the listing's quote
-    /// word with a stamp the next block fills ([`fills_at`]) under the head's desk
+    /// word with a stamp the next block fills ([`ListingSlots::fills_at`]) under the head's desk
     /// epoch, writes no slot of the desk contract that is the front's, and none of its entries
     /// disagree on a slot the listing owns, on a desk the head has not stopped. Each listing's
     /// slots come from one answer: the first, in the configured order of the URLs, that covers it.
@@ -532,7 +532,7 @@ impl NextBlock {
             else {
                 continue;
             };
-            if !fills_at(word, self.number, wanted.carries) {
+            if !quote.fills_at(word, self.number, wanted.carries) {
                 stale = true;
             } else if !quote.under_head_epoch(word) {
                 other_epoch = true;
@@ -833,8 +833,9 @@ fn given(value: Option<&str>) -> Option<&str> {
 mod tests {
     use super::*;
     use crate::pamm::protocols::efficient_prop::{
-        slots::DeskHead,
+        slots::{DeskHead, QuoteBits},
         test_support::{quote_word, FIRM_BASE, QUOTE_BASE, VECTOR_WORDS},
+        Generation,
     };
 
     /// The head the tests' maps are for the block after, and its time, a slot before slot 1,000's.
@@ -901,6 +902,7 @@ mod tests {
                 head: DeskHead { epoch, stopped },
                 head_quote: head.0,
                 head_firm: head.1,
+                bits: QuoteBits::of(Generation::Depth),
             },
             carries: false,
             needs: Vec::new(),

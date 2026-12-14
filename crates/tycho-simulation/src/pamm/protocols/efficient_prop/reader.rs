@@ -68,6 +68,8 @@ use crate::{
             slots::{HeadWords, ListingSlots, SLOT_RULE},
             state::{CreditGas, FillReads, PairPlace, PricedBlock},
             telemetry::{self, NotCovered, NotKept, PollOutcome},
+            walk::{Quote, SideWalk},
+            Generation,
         },
     },
     snapshot_feed::errors::FeedError,
@@ -114,8 +116,17 @@ const CONTROLS_WORD: u8 = 7;
 const BOARD_WORDS: [u8; 2] = [8, 9];
 
 /// The controls word's flag that lets a standing word refill a side, its walk then starting from
-/// the post's first rung (`PropAMMWords.CTL_REFILL`).
+/// the post's first rung (`PropAMMWords.CTL_REFILL`). The ladder generation refuses a post that
+/// sets it, and refills nothing.
 const CONTROLS_REFILL_BIT: usize = 66;
+
+/// How long a listing of the ladder generation fills after its controls' nonce, ms: the consent
+/// of its maker's key, 14 days (`PropAMMWords.CONSENT_MS`), which a later post renews.
+const CONSENT_MS: u64 = 1_209_600_000;
+
+/// The words of `doorView`'s answer on the first generation's front: on the ladder generation's,
+/// one more, the listing's step base.
+const DEPTH_VIEW_WORDS: usize = 24;
 
 /// The version of a depth post whose rungs [`RungPost`] reads: a depth word's bits 0-3.
 const DEPTH_VERSION: u64 = 1;
@@ -213,7 +224,9 @@ const HASH_FORM_RETRY_HEADS: u64 = 32;
 const FORM_REFUSED_CODES: [i64; 2] = [-32602, -32601];
 
 // The front's listing view, the factory's door address and the listing door's IPropAMM surface,
-// as the PropAMM front, `PropAMMListingDoors` and `PropAMMListingDoor` declare them.
+// as the PropAMM front, `PropAMMListingDoors` and `PropAMMListingDoor` declare them. `DoorView` is
+// the first generation's: the ladder generation's answer is these 24 words and the listing's step
+// base after them, which `door_view` reads.
 sol! {
     #[derive(Debug, Default)]
     struct DoorView {
@@ -352,6 +365,12 @@ pub(super) struct DoorRead {
     /// the pool's balance of it from zero, which costs more (see `FIRST_BALANCE_WRITE_GAS` in
     /// `state.rs`). False where the balance was not read.
     pub pool_lacks: (bool, bool),
+    /// On a listing of the ladder generation that reads no price print and has no credit mode,
+    /// the front's walk of the bid, which the state quotes between the samples where it pays
+    /// every one of them; `None` on any other listing.
+    pub bid_walk: Option<SideWalk>,
+    /// The same of the ask.
+    pub ask_walk: Option<SideWalk>,
 }
 
 /// Everything one read returned, at one block.
@@ -538,6 +557,18 @@ struct Listing {
     named_gas: Option<CreditGas>,
     /// The pool whose custody pays its fills: `doorView`'s `pool`.
     pool: Address,
+    /// On the ladder generation's front, what its walk reads of the head's `doorView`.
+    ladder: Option<LadderView>,
+}
+
+/// What a listing of the ladder generation's front reads of `doorView` for its walk: the quote the
+/// head holds (its standing word and the high half in the first depth word), its pair's word,
+/// whose board and price units the walk counts in, and its step base, ppm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LadderView {
+    quote: Quote,
+    pair_word: U256,
+    step_ppm: u64,
 }
 
 /// How a listing's levels age, from its controls word (`PropAMMWords`, controls): the front
@@ -554,6 +585,16 @@ struct Aging {
 }
 
 impl Aging {
+    /// How the levels of a listing whose controls word is `controls` age on a front of
+    /// `generation`: the ladder generation's never do, its controls holding the listing's key
+    /// epoch in bits 136-167, where the first generation's hold the widening and the premium.
+    fn of(generation: Generation, controls: U256) -> Self {
+        match generation {
+            Generation::Depth => Self::from_controls(controls),
+            Generation::Ladder => Self::default(),
+        }
+    }
+
     fn from_controls(controls: U256) -> Self {
         Self {
             nonce_ms: field(controls, 16, 48),
@@ -577,6 +618,9 @@ struct OpenSide {
     view: SideView,
     /// Its board word at the read's block, where the node answered it ([`BOARD_WORDS`]).
     board: Option<U256>,
+    /// On the ladder generation's front, the front's walk of it from where its board stands, on
+    /// the quote the block read fills: at no fence, so a listing reading a print may fill less.
+    walk: Option<SideWalk>,
 }
 
 impl OpenSide {
@@ -658,6 +702,14 @@ struct OpenDoor {
 }
 
 impl OpenDoor {
+    /// The walk the state may quote side `bid` by: on a listing that reads no print, whose levels
+    /// no fence clamps, and has no credit mode, whose route may take over at any size.
+    fn exact_walk(&self, bid: bool) -> Option<SideWalk> {
+        let side = if bid { &self.bid } else { &self.ask };
+        side.walk
+            .filter(|_| !self.prints && self.credit.is_none())
+    }
+
     /// What its fill reads besides the word, which the gas charged follows.
     fn fill_reads(&self) -> FillReads {
         if self.guarded_lane.is_some() {
@@ -1455,6 +1507,8 @@ pub(super) struct DoorsReader {
     /// The creation code hash of the desk contracts, on a chain whose makers have one: see
     /// [`SlotRule::account`].
     cell_codehash: Option<B256>,
+    /// The generation of the front, by that hash ([`Generation::of_desk_code`]).
+    generation: Generation,
     implementations: Vec<Address>,
     /// How many sizes each side is sampled at.
     rungs: u32,
@@ -1557,6 +1611,7 @@ impl DoorsReader {
             front,
             factory,
             cell_codehash,
+            generation: cell_codehash.map_or(Generation::Depth, Generation::of_desk_code),
             implementations,
             rungs,
             min_tip_cap_wei,
@@ -2388,6 +2443,7 @@ impl DoorsReader {
                         desks[&listing.desk],
                         listing.word_index,
                         head,
+                        self.generation,
                     )?;
                     Some((slots, head.desk))
                 });
@@ -2654,7 +2710,7 @@ impl DoorsReader {
         // listing this read leaves out never hides the ones reserved after it.
         let mut highest = 0;
         for (id, answer) in (1..=scan_to).zip(listings) {
-            let view = setting::<doorViewCall>(answer, "front's doorView")?;
+            let (view, step_ppm) = door_view(answer, self.generation)?;
             if view.pool == Address::ZERO {
                 continue;
             }
@@ -2728,19 +2784,9 @@ impl DoorsReader {
                 left_out(NotCovered::TipCapUnderFloor);
                 continue;
             }
-            // `doorView`'s depth words by role: the bid's (the base in) first, then the ask's. Each
-            // is paired with its fills once the door names its base (`open_doors`): `baseIndex` is
-            // the base's place in the pool, not in the pair.
-            let side = |first: U256, second: U256, bid: bool| SideView {
-                runs_out_ms: runs_out_ms(view.word, first, &timing),
-                drift: field(first, 92, 20),
-                nonce_ms: field(first, 12, 48),
-                post: RungPost::of(first, second, view.pairWord, bid),
-            };
-            let (bid, ask) = (
-                side(view.depth[0], view.depth[1], true),
-                side(view.depth[2], view.depth[3], false),
-            );
+            // Each side is paired with its fills once the door names its base (`open_doors`):
+            // `baseIndex` is the base's place in the pool, not in the pair.
+            let (bid, ask, ladder) = side_views(&view, step_ppm, &timing, self.generation);
             found.push(Listing {
                 id,
                 view: keccak256(&answer.returnData),
@@ -2760,6 +2806,7 @@ impl DoorsReader {
                 credit,
                 named_gas,
                 pool: view.pool,
+                ladder,
             });
         }
         let clock = FrontClock::new(&timing, block_number, timestamp, None);
@@ -2972,10 +3019,10 @@ impl DoorsReader {
                         .map_or((U256::ZERO, U256::ZERO), |fill| {
                             (fill.fillableAmountIn, fill.amountOut)
                         });
-                OpenSide { fillable, fillable_out, probe, view, board }
+                OpenSide { fillable, fillable_out, probe, view, board, walk: None }
             };
             // `fill0` sells token0 and `fill1` token1: the bid's is the one selling the base.
-            let (quote, bid, ask) = if base == listing.token0 {
+            let (quote, mut bid, mut ask) = if base == listing.token0 {
                 (
                     listing.token1,
                     side(fill0, listing.bid, *probe0, bid_board),
@@ -2996,6 +3043,27 @@ impl DoorsReader {
                 );
                 continue;
             };
+            // No word refills a side of the ladder generation, whose front refuses the flag.
+            let depth = self.generation == Generation::Depth;
+            if let Some(ladder) = listing.ladder {
+                // The consent of the maker's key ends each side's life 14 days after the
+                // controls' nonce; the quote the fill reads is the one the next block's state map
+                // writes to the listing's pair slot, where the read is of a next block, else the
+                // head's.
+                let consent_ends_ms = consent_ends_ms(controls);
+                let signed = next
+                    .and_then(|(_, state)| self.next_quote(state, listing))
+                    .unwrap_or(ladder.quote);
+                for (side, is_bid) in [(&mut bid, true), (&mut ask, false)] {
+                    side.view.runs_out_ms = side
+                        .view
+                        .runs_out_ms
+                        .min(consent_ends_ms);
+                    side.walk = side.board.and_then(|board| {
+                        SideWalk::of(&signed, is_bid, ladder.pair_word, board, ladder.step_ppm)
+                    });
+                }
+            }
             open.push(OpenDoor {
                 listing: listing.id,
                 door: listing.door,
@@ -3004,12 +3072,12 @@ impl DoorsReader {
                 word_ms: listing.word_ms,
                 bid,
                 ask,
-                aging: Aging::from_controls(controls),
+                aging: Aging::of(self.generation, controls),
                 prints,
                 guarded_lane,
                 asset_module: listing.asset_module,
                 pair: listing.pair,
-                refills: controls.bit(CONTROLS_REFILL_BIT),
+                refills: depth && controls.bit(CONTROLS_REFILL_BIT),
                 min_fill: amount24(field(settings, 160, 24)),
                 tip_cap_wei: listing.tip_cap_wei,
                 carries: listing_carries(settings),
@@ -3573,6 +3641,8 @@ impl DoorsReader {
                     .map(|gas| CreditRead { gas, bid_route_from, ask_route_from }),
                 named_gas: door.named_gas,
                 pool_lacks,
+                bid_walk: door.exact_walk(true),
+                ask_walk: door.exact_walk(false),
             });
         }
         Ok(reads)
@@ -3803,6 +3873,8 @@ impl DoorsReader {
                     .map(|gas| CreditRead { gas, bid_route_from, ask_route_from }),
                 named_gas: door.named_gas,
                 pool_lacks,
+                bid_walk: door.exact_walk(true),
+                ask_walk: door.exact_walk(false),
             });
         }
         Ok((reads, answered))
@@ -3882,6 +3954,17 @@ impl DoorsReader {
                     .into_iter()
                     .filter(|edge| *edge >= floor && *edge < side.fillable),
             );
+            // On the ladder generation, every level end its walk reaches, past the most it
+            // reports fillable too: that report holds the input to the bound's worth at the first
+            // level's price, and the door fills more whole where the deeper levels' prices take
+            // more input. A size it refuses ends the side's run there, every size below kept.
+            if let Some(walk) = side.walk {
+                all.extend(
+                    walk.level_ends()
+                        .into_iter()
+                        .filter(|end| *end >= floor),
+                );
+            }
             all.sort_unstable();
             all.dedup();
         }
@@ -4387,6 +4470,14 @@ impl DoorsReader {
         approved(primary) && (backup == 0 || approved(backup))
     }
 
+    /// The quote the next block's state map `state` writes to `listing`'s pair slot of its desk
+    /// contract ([`written_quote`]): `None` where it writes none there.
+    fn next_quote(&self, state: &serde_json::Value, listing: &Listing) -> Option<Quote> {
+        let account = SLOT_RULE.account(self.front, self.cell_codehash?, listing.desk);
+        let (slot, _) = SLOT_RULE.pair_slots(listing.word_index);
+        written_quote(state, account, slot)
+    }
+
     /// Fails fatally when the front runs an implementation outside the allow-list.
     pub(super) fn check_implementation(&self, found: Address) -> Result<(), FeedError> {
         if !self.implementations.contains(&found) {
@@ -4729,11 +4820,115 @@ const RECORD_WORDS: usize = 7;
 /// door refuses the price print the listing reads, which the asks at each second of the book's
 /// life show (see [`DoorsReader::sample`]).
 pub(super) fn runs_out_ms(word: U256, depth: U256, clock: &Timing) -> u64 {
+    let depth_out = field(depth, 60, 32) * 1000;
+    word_runs_out_ms(word, clock).min(depth_out)
+}
+
+/// A listing's two sides as `doorView` (`view`, with the listing's step base `step_ppm`) shows them
+/// on a front of `generation`, the bid's (the base in) first, then the ask's; and on the ladder
+/// generation, what its walk reads. The first generation's depth words are each side's depth post.
+/// The ladder generation's hold none: the first is the quote's high half and the third and fourth
+/// what each side has left, so a side lives as long as the word, and its controls' consent
+/// ([`consent_ends_ms`], read with them).
+fn side_views(
+    view: &DoorView,
+    step_ppm: u64,
+    timing: &Timing,
+    generation: Generation,
+) -> (SideView, SideView, Option<LadderView>) {
+    match generation {
+        Generation::Depth => {
+            let side = |first: U256, second: U256, bid: bool| SideView {
+                runs_out_ms: runs_out_ms(view.word, first, timing),
+                drift: field(first, 92, 20),
+                nonce_ms: field(first, 12, 48),
+                post: RungPost::of(first, second, view.pairWord, bid),
+            };
+            (
+                side(view.depth[0], view.depth[1], true),
+                side(view.depth[2], view.depth[3], false),
+                None,
+            )
+        }
+        Generation::Ladder => {
+            let side = SideView {
+                runs_out_ms: word_runs_out_ms(view.word, timing),
+                ..SideView::default()
+            };
+            let ladder = LadderView {
+                quote: Quote::of_view(view.word, view.depth[0]),
+                pair_word: view.pairWord,
+                step_ppm,
+            };
+            (side, side, Some(ladder))
+        }
+    }
+}
+
+/// The first millisecond at which a listing of the ladder generation whose controls word is
+/// `controls` fills nothing, on the front's clock: its maker key's consent lapses
+/// [`CONSENT_MS`] after the controls' nonce (bits 16-63), the front refusing every fill past it.
+fn consent_ends_ms(controls: U256) -> u64 {
+    field(controls, 16, 48)
+        .saturating_add(CONSENT_MS)
+        .saturating_add(1)
+}
+
+/// The quote a state map `state` (an `eth_call` state override) writes to slot `slot` of
+/// `account`, read in the ladder generation's layout of a desk contract's quote word
+/// ([`Quote::of_desk_word`]): the quote a fill in the map's block reads. `None` where the map
+/// writes no such slot, and the fill reads the head's word.
+fn written_quote(state: &serde_json::Value, account: Address, slot: U256) -> Option<Quote> {
+    let written = state
+        .as_object()?
+        .iter()
+        .find(|(key, _)| key.parse::<Address>().ok() == Some(account))?
+        .1
+        .get("stateDiff")?
+        .as_object()?;
+    let word = written
+        .iter()
+        .find(|(key, _)| key.parse::<U256>().ok() == Some(slot))?
+        .1
+        .as_str()?
+        .parse::<U256>()
+        .ok()?;
+    Some(Quote::of_desk_word(B256::from(word)))
+}
+
+/// The first millisecond at which a listing's standing word fills nothing, as [`runs_out_ms`]
+/// reads it: the bound of a side of the ladder generation, whose depth words hold no expiry.
+fn word_runs_out_ms(word: U256, clock: &Timing) -> u64 {
     let maker_ms = field(word, 72, 48);
     let life_ms = (field(word, 120, 16) * 1000).min(clock.maxTtlMs.saturating_to());
-    let word_out = (maker_ms + life_ms + 1).saturating_sub(clock.ageSlackMs.saturating_to());
-    let depth_out = field(depth, 60, 32) * 1000;
-    word_out.min(depth_out)
+    (maker_ms + life_ms + 1).saturating_sub(clock.ageSlackMs.saturating_to())
+}
+
+/// The front's `doorView` answer in the layout of its generation, with the listing's step base,
+/// ppm (zero on the first generation, whose view has none): 24 words on the first generation's
+/// front, 25 on the ladder generation's, the last its step base. An answer of another length is a
+/// front of another generation than its desk contract code hash names, which ends the feed: read
+/// in this layout, its depth words would be read as the other generation's.
+fn door_view(answer: &Call3Result, generation: Generation) -> Result<(DoorView, u64), FeedError> {
+    let view = setting::<doorViewCall>(answer, "front's doorView")?;
+    let words = match generation {
+        Generation::Depth => DEPTH_VIEW_WORDS,
+        Generation::Ladder => DEPTH_VIEW_WORDS + 1,
+    };
+    let data = answer.returnData.as_ref();
+    if data.len() != words * 32 {
+        return Err(FeedError::Fatal(format!(
+            "Efficient PropAMM: the front's doorView answered {} bytes, not the {} of the \
+             {generation:?} generation its desk contract code hash names",
+            data.len(),
+            words * 32
+        )));
+    }
+    let step_ppm = match generation {
+        Generation::Depth => 0,
+        Generation::Ladder => U256::from_be_slice(&data[DEPTH_VIEW_WORDS * 32..]).saturating_to(),
+    };
+    Ok((view, step_ppm))
 }
 
 /// A listing's taker tip cap as the front stores it (`doorView`'s `tipCap`: a 12-bit mantissa
@@ -4923,7 +5118,7 @@ mod tests {
     fn a_transport_failure_refuses_no_form() {
         assert!(!refuses_the_form(&TransportErrorKind::custom_str("timed out")));
     }
-    use crate::pamm::protocols::efficient_prop::slots::DeskHead;
+    use crate::pamm::protocols::efficient_prop::slots::{DeskHead, QuoteBits};
 
     /// What a read of one listing reading a print was asked on.
     fn sampled_on() -> SampledOn {
@@ -4945,6 +5140,7 @@ mod tests {
             credit: None,
             named_gas: None,
             pool: Address::repeat_byte(0xb0),
+            ladder: None,
         };
         SampledOn {
             head: B256::repeat_byte(0xb1),
@@ -4971,6 +5167,7 @@ mod tests {
                     head: DeskHead { epoch: 0, stopped: false },
                     head_quote: B256::ZERO,
                     head_firm: B256::ZERO,
+                    bits: QuoteBits::of(Generation::Depth),
                 },
             }],
         }
@@ -5542,5 +5739,177 @@ mod tests {
     fn the_door_selectors_are_ipropamms() {
         assert_eq!(quoteCall::SELECTOR, [0xb6, 0x46, 0x63, 0x84]);
         assert_eq!(quoteFillableCall::SELECTOR, [0x7a, 0xe8, 0x48, 0x25]);
+    }
+
+    // ---------------------------------------------------------------- the ladder generation
+
+    /// WETH/USDC's pair word, the fields a walk reads (`walk.rs`): the price-unit exponent 12 and
+    /// the board exponents 12 (WETH, the base) and 4 (USDC, the quote).
+    fn weth_usdc_pair_word() -> U256 {
+        (U256::from(12u8) << 96usize) |
+            (U256::from(12u8) << 112usize) |
+            (U256::from(4u8) << 120usize)
+    }
+
+    /// A word of 2,500 USDC a WETH cut to 26 bits, made at `maker_ms` with a 30 s life, both
+    /// offsets 100 ppm.
+    fn ladder_word(maker_ms: u64) -> U256 {
+        U256::from(1u8) |
+            (U256::from((2_500_000_000_000_000u64 >> 26) << 26) << 8usize) |
+            (U256::from(maker_ms) << 72usize) |
+            (U256::from(30u8) << 120usize) |
+            (U256::from(100u8) << 136usize) |
+            (U256::from(100u8) << 152usize)
+    }
+
+    /// A ladder generation front's view of a WETH/USDC listing quoting the contract suite's bid
+    /// (320 x 4^6 cents, a tier of an eighth and eight rungs) with `high` its high half, all of it
+    /// left, and the ask off.
+    fn ladder_view(high: u64) -> DoorView {
+        DoorView {
+            pairWord: weth_usdc_pair_word(),
+            pool: Address::repeat_byte(0xb0),
+            word: ladder_word(1_790_000_000_000),
+            depth: [U256::from(high), U256::ZERO, U256::from(13_107_200_000u64), U256::ZERO],
+            ..DoorView::default()
+        }
+    }
+
+    /// `view` as a front answers it: the first generation's 24 words, and the step base after
+    /// them where `step_ppm` gives one.
+    fn view_answer(view: &DoorView, step_ppm: Option<u64>) -> Call3Result {
+        let mut data = view.abi_encode();
+        if let Some(step_ppm) = step_ppm {
+            data.extend(U256::from(step_ppm).to_be_bytes::<32>());
+        }
+        Call3Result { success: true, returnData: data.into() }
+    }
+
+    /// The ladder generation's view is 25 words, the last the listing's step base, which a read in
+    /// its layout answers. The first generation's decoder, as the reader decoded every view
+    /// before, takes it without an error and drops the step base: so a view of the other
+    /// generation's length ends the feed, either way round.
+    #[test]
+    fn a_ladder_view_answers_its_step_base_and_no_view_reads_as_the_other_generation_s() {
+        let view = ladder_view(0x16_e800_0d40);
+        let ladder = view_answer(&view, Some(5));
+        let depth = view_answer(&view, None);
+
+        let (read, step_ppm) = door_view(&ladder, Generation::Ladder).unwrap();
+        assert_eq!((read.depth, read.word, step_ppm), (view.depth, view.word, 5));
+        assert!(doorViewCall::abi_decode_returns(&ladder.returnData).is_ok());
+        assert!(matches!(door_view(&ladder, Generation::Depth), Err(FeedError::Fatal(_))));
+        assert!(matches!(door_view(&depth, Generation::Ladder), Err(FeedError::Fatal(_))));
+        assert_eq!(
+            door_view(&depth, Generation::Depth)
+                .unwrap()
+                .1,
+            0
+        );
+    }
+
+    /// A ladder generation side lives as long as its word: its depth words hold no expiry. Read
+    /// as depth posts, as before, the bid's first word (the quote's high half) and the ask's (what
+    /// the bid has left) read an expiry of 0 to 15 seconds after 1970, and every side of the
+    /// front runs out before any book's life.
+    #[test]
+    fn a_ladder_side_lives_as_long_as_its_word() {
+        let view = ladder_view(0x16_e800_0d40);
+        let clock = Timing { maxTtlMs: U256::from(30_000u64), ..Timing::default() };
+
+        let (bid, ask, ladder) = side_views(&view, 5, &clock, Generation::Ladder);
+        let (old_bid, old_ask, _) = side_views(&view, 0, &clock, Generation::Depth);
+
+        assert_eq!((bid.runs_out_ms, ask.runs_out_ms), (1_790_000_030_001, 1_790_000_030_001));
+        assert_eq!((bid.post, bid.drift, bid.nonce_ms), (None, 0, 0));
+        let ladder = ladder.unwrap();
+        assert_eq!((ladder.step_ppm, ladder.quote.high), (5, 0x16_e800_0d40));
+        assert!(old_bid.runs_out_ms <= 15_000 && old_ask.runs_out_ms <= 15_000);
+    }
+
+    /// The ladder generation's controls (version 2) hold the listing's key epoch at bits 136-167,
+    /// where the first generation's held the widening: read as before, an epoch of 1 is a widening
+    /// of 1 ppm a root second, so a side whose later quotes the node did not show was left out.
+    /// Its levels never age, and its life ends 14 days after the controls' nonce.
+    #[test]
+    fn ladder_controls_age_nothing_and_end_at_the_consent() {
+        let nonce = 1_790_000_000_000u64;
+        let controls =
+            U256::from(2u8) | (U256::from(nonce) << 16usize) | (U256::from(1u8) << 136usize);
+
+        let aging = Aging::of(Generation::Ladder, controls);
+
+        assert_eq!((aging.widen, aging.premium, aging.window_ms, aging.grace_ms), (0, 0, 0, 0));
+        assert_eq!(Aging::of(Generation::Depth, controls).widen, 1);
+        assert_eq!(consent_ends_ms(controls), nonce + 1_209_600_000 + 1);
+    }
+
+    /// A ladder generation side is sampled at each level end of its walk: the tier and eight
+    /// rungs, nine sizes. Read as a depth post, as before, a high half whose low four bits are 1
+    /// passes the post's version check (one in sixteen quotes) and gives no boundary at all, the
+    /// bits a post's rungs sat in being zero; any other gives none either.
+    #[test]
+    fn a_ladder_side_is_sampled_at_its_level_ends() {
+        // the bid's mantissa 321: its low four bits are 1
+        let high = 0x16_e800_0d41;
+        let view = ladder_view(high);
+        let (_, _, ladder) = side_views(&view, 10, &Timing::default(), Generation::Ladder);
+        let ladder = ladder.unwrap();
+
+        let walk = SideWalk::of(&ladder.quote, true, ladder.pair_word, U256::ZERO, 10).unwrap();
+
+        assert_eq!(walk.level_ends().len(), 9);
+        let post = RungPost::of(view.depth[0], view.depth[1], view.pairWord, true);
+        assert!(post.is_some_and(|post| post.edges(U256::ZERO).is_empty()));
+    }
+
+    /// The desk contract code hash a front answers names its generation: the ladder generation's
+    /// builder and packed desk codes, and the first generation for any other, the deployed
+    /// fronts' among them.
+    #[rstest]
+    #[case::ladder_builder(
+        b256!("531dbe74be7f7326b30d9d2bf030853193a26aadf59185a30b26f4a3c17a9e07"),
+        Generation::Ladder
+    )]
+    #[case::ladder_packed(
+        b256!("a271c3b5fd9cd3f417cc5110458bbb7b88876cd9dd3df8ec47d01d98192b9da6"),
+        Generation::Ladder
+    )]
+    #[case::first_builder(
+        b256!("b4f7512e65eee793ac5939d62b8383d8544eb1ca850c276fd706e97a0b7938de"),
+        Generation::Depth
+    )]
+    #[case::first_storage(
+        b256!("0972dba2b21d750e0679e53404b218ee08e291b24b79194a666701306c1371f1"),
+        Generation::Depth
+    )]
+    fn a_front_s_desk_code_names_its_generation(
+        #[case] hash: B256,
+        #[case] generation: Generation,
+    ) {
+        assert_eq!(Generation::of_desk_code(hash), generation);
+    }
+
+    /// The next block's quote is the one its state map writes to the listing's pair slot, the
+    /// account and the slot matched by value whatever their spelling; a map writing none there
+    /// leaves the head's.
+    #[test]
+    fn the_next_block_s_quote_is_the_one_its_map_writes_to_the_pair_slot() {
+        let desk = Address::repeat_byte(0xde);
+        let stored = (U256::from(77u8) << 64usize) |
+            (U256::from(91u8) << 80usize) |
+            (U256::from(37_252_902u64) << 96usize) |
+            (U256::from(26u8) << 122usize) |
+            (U256::from(0x16_e800_0d40u64) << 128usize);
+        let state = serde_json::json!({
+            desk.to_string().to_lowercase(): { "stateDiff": { "0x107": format!("{stored:#x}") } },
+        });
+
+        let quote = written_quote(&state, desk, U256::from(0x107u64));
+
+        assert_eq!(quote, Some(Quote::of_desk_word(B256::from(stored))));
+        assert_eq!(quote.map(|quote| quote.ask_offset_ppm), Some(77));
+        assert_eq!(written_quote(&state, desk, U256::from(0x100u64)), None);
+        assert_eq!(written_quote(&state, Address::repeat_byte(0xdf), U256::from(0x107u64)), None);
     }
 }
