@@ -49,7 +49,7 @@ const TIERS: [u64; 8] = [5, 8, 10, 16, 20, 32, 40, 80];
 const TIER_DENOMINATOR: u64 = 80;
 
 /// The step bases a listing may have, ppm (`PropAMMWords.STEP_BASES`).
-pub(super) const STEP_BASES_PPM: [u64; 4] = [10, 5, 2, 1];
+const STEP_BASES_PPM: [u64; 4] = [10, 5, 2, 1];
 
 /// A side's running paid amount in its board word, bits 52-91: 40 bits (`PropAMMWords.bFilled`).
 const FILLED_BITS: usize = 40;
@@ -78,7 +78,7 @@ fn word_bits(value: U256, shift: usize, width: usize) -> u64 {
 }
 
 /// A side's total, board units (zero where the side is off), and its exponent: `hTotal`.
-pub(super) fn total(high: u64, bid: bool) -> (u64, u64) {
+fn total(high: u64, bid: bool) -> (u64, u64) {
     let field = high >> if bid { 0 } else { 13 };
     let mantissa = bits(field, 0, 9);
     let exponent = bits(field, 9, 4);
@@ -88,7 +88,7 @@ pub(super) fn total(high: u64, bid: bool) -> (u64, u64) {
 
 /// A side's ladder: the first tier's numerator over 80, the rungs (1 to 16) and the step, ppm, on a
 /// listing whose step base is `base_ppm`: `hLadder`.
-pub(super) fn ladder(high: u64, bid: bool, base_ppm: u64) -> (u64, u64, u64) {
+fn ladder(high: u64, bid: bool, base_ppm: u64) -> (u64, u64, u64) {
     let field = high >> if bid { 26 } else { 38 };
     let numerator = TIERS[usize::try_from(bits(field, 0, 3)).unwrap_or_default()];
     let rungs = bits(field, 3, 4) + 1;
@@ -105,7 +105,7 @@ fn reference(high: u64, bid: bool) -> u64 {
 /// and what it has paid past its reference's edge, both board units, and the amount a named fill
 /// starts from, `filled` lifted to the edge where the board stood within the window's top unit
 /// behind it: `hPlace`. The place may pass the total; the side then has nothing left.
-pub(super) fn place(high: u64, bid: bool, filled: u64) -> (u64, u64, u64) {
+fn place(high: u64, bid: bool, filled: u64) -> (u64, u64, u64) {
     let (total, exponent) = total(high, bid);
     let shift = 3 + 2 * exponent;
     let window_mask = (0x80u64 << shift) - 1;
@@ -115,12 +115,6 @@ pub(super) fn place(high: u64, bid: bool, filled: u64) -> (u64, u64, u64) {
     let paid = (past + lift) & window_mask;
     let lifted = (filled + lift) & ((1u64 << FILLED_BITS) - 1);
     (total, paid, lifted)
-}
-
-/// What a side has left, board units: its total less its place, not below zero (`hLeft`).
-pub(super) fn left(high: u64, bid: bool, filled: u64) -> u64 {
-    let (total, paid, _) = place(high, bid, filled);
-    total.saturating_sub(paid)
 }
 
 /// A quote as the front fills it, from where a reader finds it: its price's mantissa (the price
@@ -415,6 +409,13 @@ mod tests {
             (ask.ladder << 38) |
             (bid.reference << 50) |
             (ask.reference << 57)
+    }
+
+    /// What a side has left, board units: its total less its place, not below zero (`hLeft`,
+    /// which `doorView` answers times the board unit).
+    fn left(high: u64, bid: bool, filled: u64) -> u64 {
+        let (total, paid, _) = place(high, bid, filled);
+        total.saturating_sub(paid)
     }
 
     /// A side off: mantissa 0, one rung.
