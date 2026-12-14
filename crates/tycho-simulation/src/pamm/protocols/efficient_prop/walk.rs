@@ -483,10 +483,10 @@ mod tests {
         #[case] base: u64,
         #[case] step: u64,
     ) {
-        for (tier, numerator) in TIERS.iter().enumerate() {
-            let rungs = 1 + tier as u64 * 2;
-            let h = high(off(), side(100, 3, tier as u64, rungs, step_m, step_x, 0));
-            assert_eq!(ladder(h, false, base), (*numerator, rungs, step));
+        for (tier, numerator) in (0u64..).zip(TIERS) {
+            let rungs = 1 + tier * 2;
+            let h = high(off(), side(100, 3, tier, rungs, step_m, step_x, 0));
+            assert_eq!(ladder(h, false, base), (numerator, rungs, step));
         }
     }
 
