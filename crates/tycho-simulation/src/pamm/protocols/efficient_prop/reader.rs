@@ -3954,15 +3954,17 @@ impl DoorsReader {
                     .into_iter()
                     .filter(|edge| *edge >= floor && *edge < side.fillable),
             );
-            // On the ladder generation, every level end its walk reaches, past the most it
-            // reports fillable too: that report holds the input to the bound's worth at the first
-            // level's price, and the door fills more whole where the deeper levels' prices take
-            // more input. A size it refuses ends the side's run there, every size below kept.
+            // On the ladder generation, every level end its walk reaches; on a listing reading no
+            // print, past the most it reports fillable too: that report holds the input to the
+            // bound's worth at the first level's price, and the door fills more whole where the
+            // deeper levels' prices take more input. A size it refuses ends the side's run there,
+            // every size below kept. A print listing's largest size is the one its print's life is
+            // asked by (see [`Self::sample`]), so it stays one the door reports filling.
             if let Some(walk) = side.walk {
                 all.extend(
                     walk.level_ends()
                         .into_iter()
-                        .filter(|end| *end >= floor),
+                        .filter(|end| *end >= floor && (!door.prints || *end < side.fillable)),
                 );
             }
             all.sort_unstable();
