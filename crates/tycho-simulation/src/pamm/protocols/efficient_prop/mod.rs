@@ -759,6 +759,7 @@
 //! ends the feed, so nothing is listed that cannot be simulated.
 
 use alloy::primitives::{address, b256, Address, B256};
+use serde::{Deserialize, Serialize};
 use tycho_common::Bytes;
 
 mod desks;
@@ -769,6 +770,7 @@ mod reader;
 mod slots;
 pub mod state;
 mod telemetry;
+mod walk;
 
 pub use feed::{EfficientPropFeed, EfficientPropFeedBuilder};
 pub use state::{CreditGas, DirectionGas, EfficientPropState, PricedBlock};
@@ -902,6 +904,43 @@ pub(super) const BASE_UPGRADED_IMPLEMENTATION: Address =
     address!("474C9d3a9ae09EC37cE3234996A58F62487d2B66");
 pub(super) const BASE_UPGRADED_IMPLEMENTATION_CODEHASH: B256 =
     b256!("45d8379e8666700e4e02d81b7f87dd99e074127c50694b05135d71bc44f2aaae");
+
+/// The generation of front a deployment runs (see the module doc's "The ladder generation"):
+/// what its `doorView` answers and how its desk contracts lay out a quote.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Generation {
+    /// The fronts deployed first: each side's depth post in `doorView`'s depth words, controls
+    /// whose levels age, and a desk contract's carry and firm state at bits 201 and 205.
+    #[default]
+    Depth,
+    /// The fronts whose quotes state each side's ladder in their high half.
+    Ladder,
+}
+
+/// The creation code hash of the ladder generation's desk contracts on a chain whose builders
+/// land makers' updates (`PropAMMDeskCode.HASH`).
+pub(super) const LADDER_BUILDER_DESK_CODEHASH: B256 =
+    b256!("531dbe74be7f7326b30d9d2bf030853193a26aadf59185a30b26f4a3c17a9e07");
+
+/// The same of its packed desk contracts on a chain whose desks keep their quotes in storage, as
+/// Base's do (`PropAMMDeskPackedCode.HASH`).
+pub(super) const LADDER_STORAGE_DESK_CODEHASH: B256 =
+    b256!("a271c3b5fd9cd3f417cc5110458bbb7b88876cd9dd3df8ec47d01d98192b9da6");
+
+impl Generation {
+    /// The generation of a front whose desk contracts have the creation code hash `hash`, as the
+    /// front's `CELL_CODEHASH` answers it: the ladder generation's for its two hashes, the first
+    /// generation's for any other. The front fixes the hash at its birth and refuses an upgrade
+    /// to a build answering another, so a front's generation never changes.
+    pub(super) fn of_desk_code(hash: B256) -> Self {
+        if [LADDER_BUILDER_DESK_CODEHASH, LADDER_STORAGE_DESK_CODEHASH].contains(&hash) {
+            Self::Ladder
+        } else {
+            Self::Depth
+        }
+    }
+}
 
 impl EfficientPropDeployment {
     /// The front deployed on Ethereum, as this integration was checked against it and as its
