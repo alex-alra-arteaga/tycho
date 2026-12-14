@@ -35,9 +35,10 @@ use crate::{
         BID_VALID_UNTIL_MS_ATTRIBUTE, BNB_IMPLEMENTATION_CODEHASH,
         ETHEREUM_IMPLEMENTATION_CODEHASH, ETHEREUM_PRICE_SOURCES,
         ETHEREUM_UPGRADED_IMPLEMENTATION_CODEHASH, EXPECTED_GAS_ATTRIBUTE,
-        FALLBACK_PROTOCOL_SYSTEM, GAS_LIMIT_ADDITION_ATTRIBUTE, PAMM_ADDRESS_ATTRIBUTE,
-        PROTOCOL_SYSTEM, PROTOCOL_TYPE, QUOTE_LAYOUT_BUILDER, TIP_CAP_WEI_ATTRIBUTE,
-        VALID_FROM_BLOCK_ATTRIBUTE,
+        FALLBACK_PROTOCOL_SYSTEM, GAS_LIMIT_ADDITION_ATTRIBUTE,
+        LADDER_BASE_IMPLEMENTATION_CODEHASH, LADDER_BNB_IMPLEMENTATION_CODEHASH,
+        LADDER_ETHEREUM_IMPLEMENTATION_CODEHASH, PAMM_ADDRESS_ATTRIBUTE, PROTOCOL_SYSTEM,
+        PROTOCOL_TYPE, QUOTE_LAYOUT_BUILDER, TIP_CAP_WEI_ATTRIBUTE, VALID_FROM_BLOCK_ATTRIBUTE,
     },
     snapshot_feed::{
         errors::FeedError,
@@ -187,6 +188,36 @@ impl EfficientPropFeedBuilder {
     pub fn bnb(book_config: BookFeedConfig, rpc_url: String) -> Self {
         let mut builder = Self::new(book_config, rpc_url, EfficientPropDeployment::bnb())
             .with_implementation_code_hashes([bytes32(BNB_IMPLEMENTATION_CODEHASH)])
+            .preset_for(Chain::Bsc);
+        builder
+            .usd_quote_tokens
+            .insert(Bytes::from(BNB_USD1.0.to_vec()));
+        builder
+    }
+
+    /// A feed of the ladder generation's front on Ethereum
+    /// ([`EfficientPropDeployment::ethereum_ladder`]), beside the one [`Self::ethereum`] reads:
+    /// what is left to set is as there, and which price sources to approve
+    /// ([`Self::approved_price_sources`]), none here until the deploy registers them. The preset
+    /// pins its implementation's code hash, a placeholder until the deploy, and does not build
+    /// until then.
+    pub fn ethereum_ladder(book_config: BookFeedConfig, rpc_url: String) -> Self {
+        Self::new(book_config, rpc_url, EfficientPropDeployment::ethereum_ladder())
+            .with_implementation_code_hashes([bytes32(LADDER_ETHEREUM_IMPLEMENTATION_CODEHASH)])
+            .preset_for(Chain::Ethereum)
+    }
+
+    /// The same on Base ([`EfficientPropDeployment::base_ladder`]), as [`Self::base`] is set.
+    pub fn base_ladder(book_config: BookFeedConfig, rpc_url: String) -> Self {
+        Self::new(book_config, rpc_url, EfficientPropDeployment::base_ladder())
+            .with_implementation_code_hashes([bytes32(LADDER_BASE_IMPLEMENTATION_CODEHASH)])
+            .preset_for(Chain::Base)
+    }
+
+    /// The same on BNB Chain ([`EfficientPropDeployment::bnb_ladder`]), as [`Self::bnb`] is set.
+    pub fn bnb_ladder(book_config: BookFeedConfig, rpc_url: String) -> Self {
+        let mut builder = Self::new(book_config, rpc_url, EfficientPropDeployment::bnb_ladder())
+            .with_implementation_code_hashes([bytes32(LADDER_BNB_IMPLEMENTATION_CODEHASH)])
             .preset_for(Chain::Bsc);
         builder
             .usd_quote_tokens
@@ -708,7 +739,19 @@ impl EfficientPropFeedBuilder {
             .iter()
             .map(|implementation| address(implementation, "front implementation"))
             .collect::<Result<Vec<_>, _>>()?;
+        // A preset's placeholder, before the deploy it names: no front answers there.
         let (front, factory) = (address(front, "front")?, address(factory, "factory")?);
+        if [front, factory]
+            .iter()
+            .chain(&implementations)
+            .any(|address| *address == Address::ZERO)
+        {
+            return Err(FeedError::InvalidInput(
+                "Efficient PropAMM front, factory or implementation is the zero address: a \
+                 preset of a deployment not made yet"
+                    .into(),
+            ));
+        }
         // The front's generation, by its desk contracts' code hash, which every poll holds to
         // the front's own answer.
         let generation = cell_codehash.map_or(Generation::Depth, Generation::of_desk_code);
@@ -10348,6 +10391,36 @@ mod tests {
                     implementations: EfficientPropDeployment::bnb().implementations,
                     ..ethereum
                 }
+            );
+        }
+
+        /// The ladder generation's presets name its desk contract code hashes, the builder one on
+        /// Ethereum and BNB Chain and the packed one on Base, which tell a feed the front's
+        /// generation; until the deploy fills their placeholders they do not build, no front
+        /// answering at the zero address.
+        #[test]
+        fn the_ladder_presets_name_their_desks_and_wait_for_the_deploy() {
+            use crate::pamm::protocols::efficient_prop::{
+                Generation, LADDER_BUILDER_DESK_CODEHASH, LADDER_STORAGE_DESK_CODEHASH,
+            };
+            for (deployment, hash) in [
+                (EfficientPropDeployment::ethereum_ladder(), LADDER_BUILDER_DESK_CODEHASH),
+                (EfficientPropDeployment::base_ladder(), LADDER_STORAGE_DESK_CODEHASH),
+                (EfficientPropDeployment::bnb_ladder(), LADDER_BUILDER_DESK_CODEHASH),
+            ] {
+                assert_eq!(deployment.cell_codehash, Some(bytes32(hash)));
+                assert_eq!(Generation::of_desk_code(hash), Generation::Ladder);
+            }
+            assert_eq!(EfficientPropDeployment::base_ladder().quote_layout, None);
+
+            let built =
+                EfficientPropFeedBuilder::base_ladder(book_config(), "http://node".to_string())
+                    .build_path();
+
+            assert!(
+                matches!(&built, Err(FeedError::InvalidInput(m)) if m.contains("zero address")),
+                "{:?}",
+                built.err()
             );
         }
 

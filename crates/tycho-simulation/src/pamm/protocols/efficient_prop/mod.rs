@@ -731,6 +731,43 @@
 //! so a book there is simulated and cannot be encoded. The path runs in this module's offline
 //! tests.
 //!
+//! # The ladder generation
+//!
+//! A front of the ladder generation is a new deployment beside the one
+//! above, not an upgrade of it: a front refuses an upgrade to a build whose desk contracts have
+//! another code hash, and this generation's desk contracts have new ones. Its listings move only
+//! where their makers move them, so a feed of each front runs side by side for as long as the
+//! first generation's listings trade. Each feed tells its front's generation from the desk
+//! contract code hash the front itself answers (`CELL_CODEHASH`, checked against the configured
+//! one at every poll, see below): the two hashes of this generation name it, any other the first. A
+//! front answering `doorView` in the other generation's layout ends the feed.
+//!
+//! What changes for the reader:
+//! - `doorView` answers 25 words: the last is the listing's step base (`stepPpm`), the unit of
+//!   every step its quotes sign. Its depth words hold no depth post: the first is the quote's high
+//!   half, the second zero, the third and fourth what the bid and the ask have left, in base units
+//!   of the token each pays. A listing whose controls refuse every fill (not of its key epoch,
+//!   paused by its maker, or past their 14 days' consent) shows the view's flag bit 1, and one
+//!   frozen or paused bits 2 and 3: none of them is read further.
+//! - A side's levels never age: no drift, widening or premium. A listing stops filling when its
+//!   word's life ends or, 14 days after its controls' nonce, its maker's consent does
+//!   (`PropAMMWords.CONSENT_MS`); the earlier of the two ends each side's life.
+//! - A side's price for size is a ladder its quote states (`walk.rs`): a total, a first tier at the
+//!   side's offset and up to 16 equal rungs, each a step further, net of what the side paid since
+//!   the reference its maker signed. Each side is sampled at every level end its walk reaches (in
+//!   place of the depth post's rung boundaries). On a listing that reads no price print and has no
+//!   credit mode, the state then quotes the front's own walk between its samples, to the base unit,
+//!   wherever that walk pays exactly what the door quoted at every sample; elsewhere the chords
+//!   quote as above. On a listing reading a print the print's fence may clamp each level, so its
+//!   level ends are sampled and its chords quote.
+//! - A builder desk contract's quote word holds its carry at bit 63 and its firm state at bit 252
+//!   (bits 201 and 205 before), its version at 192-206 (`slots.rs`); the next block's walk is read
+//!   from the quote word the state map writes.
+//! - No fill of this generation has been measured on any chain, so a listing of it is charged no
+//!   figure of this crate's own: on Ethereum it settles through the fallback router as above, and
+//!   sent direct it is served only where its gas is named
+//!   ([`EfficientPropFeedBuilder::credit_listing`]).
+//!
 //! # What this integration depends on
 //!
 //! On Ethereum and BNB Chain the quote contract's layout is configured
@@ -942,6 +979,26 @@ impl Generation {
     }
 }
 
+/// PLACEHOLDER, set at the deploy: the ladder generation's front proxy on Ethereum. A preset
+/// holding a zero address does not build ([`EfficientPropFeedBuilder::build`]).
+pub(super) const LADDER_ETHEREUM_FRONT: Address = Address::ZERO;
+/// PLACEHOLDER, set at the deploy: its listing-door factory on Ethereum.
+pub(super) const LADDER_ETHEREUM_FACTORY: Address = Address::ZERO;
+/// PLACEHOLDER, set at the deploy: its implementation on Ethereum, and that implementation's
+/// runtime code hash, which [`EfficientPropFeedBuilder::with_implementation_code_hashes`] pins.
+pub(super) const LADDER_ETHEREUM_IMPLEMENTATION: Address = Address::ZERO;
+pub(super) const LADDER_ETHEREUM_IMPLEMENTATION_CODEHASH: B256 = B256::ZERO;
+/// PLACEHOLDER, set at the deploy: the same four on Base.
+pub(super) const LADDER_BASE_FRONT: Address = Address::ZERO;
+pub(super) const LADDER_BASE_FACTORY: Address = Address::ZERO;
+pub(super) const LADDER_BASE_IMPLEMENTATION: Address = Address::ZERO;
+pub(super) const LADDER_BASE_IMPLEMENTATION_CODEHASH: B256 = B256::ZERO;
+/// PLACEHOLDER, set at the deploy: the same four on BNB Chain.
+pub(super) const LADDER_BNB_FRONT: Address = Address::ZERO;
+pub(super) const LADDER_BNB_FACTORY: Address = Address::ZERO;
+pub(super) const LADDER_BNB_IMPLEMENTATION: Address = Address::ZERO;
+pub(super) const LADDER_BNB_IMPLEMENTATION_CODEHASH: B256 = B256::ZERO;
+
 impl EfficientPropDeployment {
     /// The front deployed on Ethereum, as this integration was checked against it and as its
     /// recorded polls hold it (`testdata/`): the front proxy
@@ -1023,6 +1080,57 @@ impl EfficientPropDeployment {
             // no upgraded implementation is reviewed for BNB Chain yet: the standing one alone
             implementations: vec![Bytes::from(STANDING_IMPLEMENTATION.0.to_vec())],
             ..Self::ethereum()
+        }
+    }
+
+    /// The ladder generation's front on Ethereum, beside [`Self::ethereum`]'s: its front, factory
+    /// and implementation (placeholders until the deploy, so the preset does not build yet), the
+    /// quote layout [`QUOTE_LAYOUT_BUILDER`] and the generation's builder desk contract code hash.
+    pub fn ethereum_ladder() -> Self {
+        Self::ladder(
+            LADDER_ETHEREUM_FRONT,
+            LADDER_ETHEREUM_FACTORY,
+            LADDER_ETHEREUM_IMPLEMENTATION,
+            Some(QUOTE_LAYOUT_BUILDER),
+            LADDER_BUILDER_DESK_CODEHASH,
+        )
+    }
+
+    /// The same on Base, with no quote layout and the generation's packed desk contract code hash.
+    pub fn base_ladder() -> Self {
+        Self::ladder(
+            LADDER_BASE_FRONT,
+            LADDER_BASE_FACTORY,
+            LADDER_BASE_IMPLEMENTATION,
+            None,
+            LADDER_STORAGE_DESK_CODEHASH,
+        )
+    }
+
+    /// The same on BNB Chain, as on Ethereum.
+    pub fn bnb_ladder() -> Self {
+        Self::ladder(
+            LADDER_BNB_FRONT,
+            LADDER_BNB_FACTORY,
+            LADDER_BNB_IMPLEMENTATION,
+            Some(QUOTE_LAYOUT_BUILDER),
+            LADDER_BUILDER_DESK_CODEHASH,
+        )
+    }
+
+    fn ladder(
+        front: Address,
+        factory: Address,
+        implementation: Address,
+        quote_layout: Option<&str>,
+        cell_codehash: B256,
+    ) -> Self {
+        Self {
+            quote_layout: quote_layout.map(str::to_string),
+            front: Bytes::from(front.0.to_vec()),
+            factory: Bytes::from(factory.0.to_vec()),
+            cell_codehash: Some(Bytes::from(cell_codehash.0.to_vec())),
+            implementations: vec![Bytes::from(implementation.0.to_vec())],
         }
     }
 }
