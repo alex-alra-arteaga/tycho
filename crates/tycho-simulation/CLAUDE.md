@@ -193,13 +193,15 @@ for any protocol indexed by Tycho.
   listing and one book per door (the door in `pamm_address`, the listing's tip cap in
   `tip_cap_wei`), filled by the generic `PropAMMSwapEncoder` and `PropAMMExecutor`, or on Ethereum
   by default through `PropAMMFallbackRouter` (`fallback:pamm:efficient_prop`). Nothing of the
-  venue's pricing is ported: `reader.rs` finds the doors (the front's `doorView` scan, each door the
+  venue's pricing is ported but `walk.rs` (below): `reader.rs` finds the doors (the front's `doorView` scan, each door the
   factory's CREATE2 child) and samples each door's own `quote`; `overrides.rs` reads the next
   block's state maps (`titan_getPammStateOverrides`), since a maker's update lands only in a
   builder's block (`Cadence`: Ethereum's slots, BNB Chain's 450 ms blocks); `slots.rs` is the quote
   contract's slot rule; `ladder.rs` quotes the samples exactly and along floored chords, nothing
-  outside them; `state.rs` holds the gas and each side's deadline; `desks.rs` the approved makers;
-  `telemetry.rs` the feed's metrics (polls by outcome, listings covered or not by reason, the node's
+  outside them; `walk.rs` is the one piece of the front ported, the ladder generation's fill walk
+  (`PropAMMFront._ladder`), which `ladder.rs` quotes between the samples of a listing reading no
+  print, only where it pays every sample to the unit; `state.rs` holds the gas and each side's
+  deadline; `desks.rs` the approved makers; `telemetry.rs` the feed's metrics (polls by outcome, listings covered or not by reason, the node's
   answer age). `mod.rs` documents every rule; what a change must keep:
   - a listing is served only where its maker's desk contract is approved (`with_approved_desks`,
     or the list at `with_approved_desks_url` while its last read is fresh; neither: nothing is
@@ -223,8 +225,16 @@ for any protocol indexed by Tycho.
   - a size is quoted only where the door answered it at the read, in every block of the book's
     life; a component names that life in `valid_from_block`, `bid_valid_until_ms` and
     `ask_valid_until_ms`. A side on a depth post is also asked at each rung boundary its walk
-    crosses (`RungPost`, record words 8 and 9 for the fill memory): sizes only, never prices; a
+    crosses (`RungPost`, record words 8 and 9 for the fill memory), and a side of the ladder
+    generation at each level end of its walk (`SideWalk::level_ends`): sizes only, never prices; a
     credit listing keeps the grid
+  - a front's generation (`Generation`) is the one its desk contract code hash names
+    (`Generation::of_desk_code`, the front's `CELL_CODEHASH` checked every poll): it decides
+    `doorView`'s layout (24 or 25 words; another length ends the feed), the controls' and depth
+    words' meaning and a desk contract's carry and firm bits (`slots::QuoteBits`). The ladder
+    generation is a new front beside the first, one feed each; its gas has no measured figure yet
+    (`LADDER_ETHEREUM_MEASURED`), and its presets (`*_ladder()`) hold zero-address placeholders
+    that refuse to build until its deploy
   - a poll asks no door only where everything the doors' answers are read from equals the last
     sampled poll's (`SampledOn` in `reader.rs`): the head's hash and number, the next block's
     number and second, the whole state override sent, each listing taken with its `doorView`
